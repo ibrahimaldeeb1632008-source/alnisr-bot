@@ -536,18 +536,54 @@ const LINK_FAIL = "اللينك مش مفتوح معايا، ممكن تبعتل
 // ---------------------------------------------------------------- handler
 
 // كلمات مفتاحية بتتحول لأوامر — بشرط إن الرسالة تكون الكلمة لوحدها
-const BARE_MAP = [
-  [/^(اشتراك|الاشتراك|باقات|باقة|باقتي|sub|subscribe|subscription)$/i, "/subscribe"],
-  [/^(حالتي|مستواي|حالة حسابي|status|حدودي|حدي|الحدود|حدود)$/i, "/mystatus"],
-  [/^(موديل|الموديل|model)$/i, "/model"],
-  [/^(مساعدة|مساعده|help|اوامر|أوامر|commands|الاوامر)$/i, "/help"],
-  [/^(وضع الصوت|اعدادات الصوت|إعدادات الصوت|voice settings|voice mode)$/i, "/voice"],
+const CMD_WORDS = [
+  ["/subscribe", ["اشتراك", "الاشتراك", "باقات", "باقه", "باقتي", "sub", "subscribe", "subscription"]],
+  ["/mystatus", ["حالتي", "مستواي", "حاله", "status", "حدودي", "حدي", "الحدود", "حدود", "حسابي"]],
+  ["/model", ["موديل", "الموديل", "model"]],
+  ["/help", ["مساعده", "help", "اوامر", "commands", "الاوامر"]],
+  ["/voice", ["وضع", "الصوت", "اعدادات", "voice", "settings", "mode"]],
 ];
 
+// مسافة تحرير واحدة بس
+function closeTo(word, target) {
+  if (word === target) return true;
+  if (Math.abs(word.length - target.length) > 1) return false;
+  const a = word, b = target;
+  let i = 0, j = 0, edits = 0;
+  while (i < a.length && j < b.length) {
+    if (a[i] === b[j]) { i++; j++; continue; }
+    if (++edits > 1) return false;
+    if (a.length > b.length) i++;
+    else if (b.length > a.length) j++;
+    else { i++; j++; }
+  }
+  return edits + (a.length - i) + (b.length - j) <= 1;
+}
+
+// نوحّد الهمزات والتشكيل عشان «إشتراك» و«اشتراك» و«الإشتراك» يبقوا نفس الكلمة
+function normalizeAr(x) {
+  return String(x || "")
+    .replace(/[\u064B-\u065F\u0670\u0640]/g, "")
+    .replace(/[أإآٱ]/g, "ا")
+    .replace(/ى/g, "ي")
+    .replace(/ؤ/g, "و")
+    .replace(/ئ/g, "ي")
+    .replace(/ة/g, "ه")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 function mapBareCommand(t) {
-  const s = String(t || "").trim().replace(/[\s؟!.،,]+$/g, "");
-  if (!s || s.split(/\s+/).length > 3) return t;
-  for (const [re, cmd] of BARE_MAP) if (re.test(s)) return cmd;
+  const raw = String(t || "").trim().replace(/[\s؟!.،,؛:]+$/g, "");
+  const s = normalizeAr(raw);
+  if (!s) return t;
+  // أسئلة حالة الاشتراك: «اشتراكي خلص امتى؟»
+  if (/(اشتراكي|الاشتراك بتاعي)/.test(s) && /(خلص|باقي|فاضل|امتي|متي|لحد|لغايه|بينتهي)/.test(s)) return "/mystatus";
+  const words = s.split(" ");
+  if (words.length > 2) return t;
+  for (const [cmd, keys] of CMD_WORDS) {
+    if (words.every((w) => keys.some((k) => closeTo(w, k)))) return cmd;
+  }
   return t;
 }
 
