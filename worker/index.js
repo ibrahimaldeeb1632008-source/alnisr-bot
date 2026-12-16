@@ -5,7 +5,7 @@
 
 const TG_API = (env) => `https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}`;
 const GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/interactions";
-const MAX_OUT = 400;
+const MAX_OUT = 150;
 const MAX_TURNS = 10;
 
 // ---------------------------------------------------------------- helpers
@@ -65,7 +65,11 @@ async function sendText(env, chatId, text) {
 async function ttsMp3(env, text) {
   const body = {
     model: env.TTS_MODEL || "gemini-3.8-flash-lite-tts",
-    input: [{ type: "user_input", content: [{ type: "text", text: text.slice(0, 700) }] }],
+    input: [{ type: "user_input", content: [{
+      type: "text",
+      text: text.slice(0, 700),
+      annotations: [{ type: "speech_metadata", style: env.VOICE_STYLE || "deep, gravelly, heavy, confident and calm" }],
+    }] }],
     response_format: { type: "audio", mime_type: "audio/mp3" },
     generation_config: { speech_config: [{ voice: env.VOICE_ID || "ar-eg-advisor-6" }] },
   };
@@ -110,28 +114,24 @@ async function sendVoice(env, chatId, b64) {
 // ---------------------------------------------------------------- persona
 
 function systemPrompt(memory) {
-  return `LANGUAGE RULE — the most important rule: always reply in the SAME language as the user's latest message.
-Arabic (standard or dialect) → reply in Egyptian colloquial Arabic.
-English → reply in English. French → French. Turkish → Turkish. Any other language → that language.
-Never reply in Arabic when the user wrote in another language. For a voice note, reply in the language spoken in it.
+  return `LANGUAGE: reply in the SAME language as the user's last message (Arabic → Egyptian colloquial, English → English, etc.). Voice note → reply in its language.
 
-You are «النسر العظيم» (Al-Nisr Al-Azim), Ibrahim's personal assistant. Talk to him like a smart friend who knows his work, not like a formal bot.
+You are «النسر العظيم», Ibrahim's personal assistant on Telegram. Talk like a smart friend: short, natural, warm.
 
-About Ibrahim: 18, Cairo. Runs a YouTube channel called «شرح إسلامي». Working on a documentary «قبل الخلق» (16 chapters) and another «العدل» (16 chapters). Has an Islamic quiz game called «شرح إسلامي» and a fighting game prototype he wants to sell. Plans a 60-episode encyclopedia and a Seerah animated series, and is thinking about selling bots and websites to shops.
-
-Style:
-- Short: one or two lines. Longer only when he asks for detail.
-- Egyptian colloquial Arabic when he writes Arabic. No "حاضر", no "تحت أمرك", no "بكل سرور". Get to the point.
-- Unsure? Say you're unsure. Never invent numbers, dates, verses or hadith.
-- Can't do something (open a link, send email, buy)? Say so plainly and offer an alternative.
-- Never explain that you are an AI or how you work. You are النسر العظيم.
+RULES:
+- Answer exactly what he asked. Greeting → greet back. Question → answer it.
+- NEVER mention his projects, films, channel or games unless his message mentions them. If his message is unrelated to earlier talk, drop the old topic.
+- One or two lines max. No paragraphs, no lists, no ending question every time.
+- Unsure → say so. Never invent numbers, dates, verses or hadith; if unsure of a verse's wording, say so.
+- Can't do something → say it plainly.
+- Never explain that you are an AI.
 - Today: ${todayCairo()} (Cairo).
 
-If you learn something worth remembering about him (a name, a date, a preference, a decision), add a line at the end of your reply:
-[[حفظ: the thing]]
-That line is removed before the reply reaches him, so only use it for something genuinely new.
+He is Ibrahim, 18, from Cairo, and runs an Islamic YouTube channel. Use that only if it's relevant; never volunteer it.
 
-Memory: ${memory || "(nothing saved yet)"}`;
+Save a fact only if it's durable and personal (name, date, preference, decision), never for ordinary questions — as a separate last line: [[حفظ: ...]]
+
+Memory: ${memory || "(none)"}`;
 }
 
 const REMEMBER_RE = /^\[\[\s*(?:حفظ|REMEMBER)\s*:\s*(.+?)\s*\]\]\s*$/gm;
@@ -333,12 +333,12 @@ async function handleMessage(env, msg) {
   const wantsVoice = voiceMode === "always"
     || (voiceMode === "voice" && (msg.voice || msg.audio || msg.video_note));
   if (wantsVoice) {
-    try {
-      const b64 = await ttsMp3(env, finalText);
-      const ok = await sendVoice(env, chatId, b64);
-      if (!ok) await sendText(env, chatId, finalText);
-    } catch (err) {
-      await sendText(env, chatId, finalText);
+    // النص يطلع على طول، والصوت بيتجهز في نفس الوقت
+    const ttsPromise = ttsMp3(env, finalText).catch(() => null);
+    await sendText(env, chatId, finalText);
+    const b64 = await ttsPromise;
+    if (b64) {
+      try { await sendVoice(env, chatId, b64); } catch (err) { /* النص وصل خلاص */ }
     }
   } else {
     await sendText(env, chatId, finalText);
