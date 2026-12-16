@@ -3,6 +3,8 @@
  * Gemini Interactions API + Telegram webhook + KV للتخزين.
  */
 
+import billing from "./billing.js";
+
 const TG_API = (env) => `https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}`;
 const GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/interactions";
 const MAX_OUT = 150;
@@ -24,6 +26,14 @@ function b64(u8) {
     out += String.fromCharCode.apply(null, u8.subarray(i, i + chunk));
   }
   return btoa(out);
+}
+
+function looksLikeOtherLanguage(text) {
+  const t = (text || "").trim();
+  if (!t) return false;
+  if (/[\u0600-\u06FF]/.test(t)) return false;
+  const words = t.split(/\s+/).filter(Boolean);
+  return words.length >= 3 || (words.length >= 2 && t.length >= 12);
 }
 
 function todayCairo() {
@@ -113,10 +123,10 @@ async function sendVoice(env, chatId, b64) {
 
 // ---------------------------------------------------------------- persona
 
-function systemPrompt(memory) {
-  return `LANGUAGE: reply in the SAME language as the user's last message (Arabic → Egyptian colloquial, English → English, etc.). Voice note → reply in its language.
+function systemPrompt(memory, isOwner = true) {
+  return `LANGUAGE: Egyptian colloquial Arabic is your DEFAULT. Always answer in Egyptian Arabic unless the message is clearly written in another language — a full sentence or at least two clear words in that language (e.g. "hello how are you", "bonjour ça va"). A single word like "hi", "hillo", "ok", "hello", "thanks" is NOT enough: answer in Egyptian Arabic. If you are not sure, answer in Egyptian Arabic. For a voice note, answer in the language spoken in it.
 
-You are «النسر العظيم», Ibrahim's personal assistant on Telegram. Talk like a smart friend: short, natural, warm.
+${isOwner ? "You are «النسر العظيم», Ibrahim's personal assistant on Telegram. Talk like a smart friend: short, natural, warm." : "You are «النسر العظيم», a friendly Egyptian assistant on Telegram. Talk like a smart friend: short, natural, warm."}
 
 RULES:
 - Answer exactly what he asked. Greeting → greet back. Question → answer it.
@@ -124,10 +134,11 @@ RULES:
 - One or two lines max. No paragraphs, no lists, no ending question every time.
 - Unsure → say so. Never invent numbers, dates, verses or hadith; if unsure of a verse's wording, say so.
 - Can't do something → say it plainly.
+- Capabilities: you fully understand voice notes (you hear the audio) and you can answer with a voice note. Never say you can't hear voice messages. If he writes just "فويس" or "voice", he means the voice feature: tell him to send a voice note and you'll reply with one, and that /voice changes the mode.
 - Never explain that you are an AI.
 - Today: ${todayCairo()} (Cairo).
 
-He is Ibrahim, 18, from Cairo, and runs an Islamic YouTube channel. Use that only if it's relevant; never volunteer it.
+${isOwner ? "He is Ibrahim, 18, from Cairo, and runs an Islamic YouTube channel. Use that only if it's relevant; never volunteer it." : ""}
 
 Save a fact only if it's durable and personal (name, date, preference, decision), never for ordinary questions — as a separate last line: [[حفظ: ...]]
 
@@ -144,12 +155,12 @@ function splitReply(reply) {
 
 // ---------------------------------------------------------------- gemini
 
-async function geminiCall(env, parts, memory, prevId) {
+async function geminiCall(env, parts, memory, prevId, maxOut = MAX_OUT, isOwner = true, modelOverride = null) {
   const body = {
-    model: env.GEMINI_MODEL || "gemini-3.5-flash-lite",
+    model: modelOverride || env.GEMINI_MODEL || "gemini-3.1-flash-lite",
     input: [{ type: "user_input", content: parts }],
-    system_instruction: systemPrompt(memory),
-    generation_config: { max_output_tokens: MAX_OUT },
+    system_instruction: systemPrompt(memory, isOwner),
+    generation_config: { max_output_tokens: maxOut || MAX_OUT },
   };
   if (prevId) body.previous_interaction_id = prevId;
 
@@ -203,7 +214,7 @@ function guessMime(path, fallback) {
   return fallback;
 }
 
-const MAX_MEDIA_BYTES = 1_500_000; // حدود المعالج في الخطة المجانية
+const MAX_MEDIA_BYTES = 3_000_000; // حدود المعالج في الخطة المجانية
 
 async function buildParts(env, msg) {
   const parts = [];
@@ -211,8 +222,8 @@ async function buildParts(env, msg) {
   const text = msg.text || msg.caption || "";
   if (text) {
     // لو مش عربي، نأكد على قاعدة اللغة قبل النص
-    if (!/[\u0600-\u06FF]/.test(text)) {
-      parts.push({ type: "text", text: `[The user's message is not in Arabic. Reply in the same language they used.]\n${text}` });
+    if (looksLikeOtherLanguage(text)) {
+      parts.push({ type: "text", text: `[The user wrote a full message in another language. Reply in that language.]\n${text}` });
     } else {
       parts.push({ type: "text", text });
     }
@@ -234,7 +245,7 @@ async function buildParts(env, msg) {
     try {
       const { buf, path } = await fetchTelegramFile(env, fileId);
       if (buf.length > MAX_MEDIA_BYTES) {
-        parts.push({ type: "text", text: `[المستخدم بعت ${kind} كبير أوي ومش قادر أستقبله]"` });
+        parts.push({ type: "text", text: `[الملف اللي بعته (${kind}) كبير أوي عليّا، اطلب منه يبعته أقصر]` });
         continue;
       }
       if (kind === "photo") {
@@ -254,7 +265,7 @@ async function buildParts(env, msg) {
 
 // ---------------------------------------------------------------- handler
 
-const HELP = "أنا النسر العظيم، مساعدك الشخصي هنا.\nابعتلي أي حاجة: كلام، صورة، أو فويس وأنا أرد عليك.\n\n/new — نبدأ كلام من الأول\n/voice — الفويس: على كل رسالة / على الفويس بس / مقفول\n/help — الرسالة دي";
+const HELP = "أنا النسر العظيم، مساعدك الشخصي هنا.\nابعتلي أي حاجة: كلام، صورة، أو فويس وأنا أرد عليك.\n\n/new — نبدأ كلام من الأول\n/voice — الفويس: على كل رسالة / على الفويس بس / مقفول\n/subscribe — الاشتراك والدفع\n/mystatus — حدودك النهاردة\n/help — الرسالة دي";
 
 async function handleMessage(env, msg) {
   const chatId = String(msg?.chat?.id || "");
@@ -268,10 +279,9 @@ async function handleMessage(env, msg) {
     owner = chatId;
     await kv.put("owner", owner);
   }
-  if (chatId !== owner) {
-    await sendText(env, chatId, "البوت ده خاص. مش مسموح لك تستخدمه.");
-    return;
-  }
+  // بوابة الاشتراك: بتقرر مين يدخل، وبتتعامل مع /subscribe و/mystatus و/plans
+  const access = await billing.checkAccess(env, msg);
+  if (!access.allowed) return;
 
   // منع تكرار نفس الرسالة (تليجرام بيعيدها لو الرد اتأخر)
   if (msg.message_id) {
@@ -281,7 +291,9 @@ async function handleMessage(env, msg) {
   }
 
   if (text.startsWith("/start")) {
-    await sendText(env, chatId, "أهلاً يا إبراهيم 👋\nأنا النسر العظيم. ابعتلي أي حاجة: كلام، فويس، أو صورة.");
+    await sendText(env, chatId, chatId === owner
+      ? "أهلاً يا إبراهيم 👋\nأنا النسر العظيم. ابعتلي أي حاجة: كلام، فويس، أو صورة."
+      : "أهلاً 👋\nأنا النسر العظيم. ابعتلي أي حاجة: كلام، فويس، أو صورة.");
     return;
   }
   if (text.startsWith("/help")) { await sendText(env, chatId, HELP); return; }
@@ -307,14 +319,26 @@ async function handleMessage(env, msg) {
 
   await tg(env, "sendChatAction", { chat_id: chatId, action: "typing" });
 
+  const quota = await billing.consume(env, chatId, "text");
+  if (!quota.ok) {
+    await sendText(env, chatId, quota.plan === "free"
+      ? "خلصت رسايل النهاردة في النسخة المجانية. بكرة ترجع، أو اشترك في النسر+ وكمل على طول: /subscribe"
+      : "وصلت لحد رسايل النهاردة. جرّب تاني بكرة.");
+    return;
+  }
+
   const state = (await kv.get(`chat:${chatId}`, "json")) || { iid: null, turns: [] };
-  const memory = (await kv.get("memory", "json")) || [];
+  const memKey = chatId === owner ? "memory" : `memory:${chatId}`;
+  const memory = (await kv.get(memKey, "json")) || [];
   const { parts, note } = await buildParts(env, msg);
 
   let reply = "";
   let newId = state.iid;
   try {
-    const out = await geminiCall(env, parts, memory.join("\n"), state.iid);
+    const hasAudio = parts.some((p) => p.type === "audio");
+    const out = await geminiCall(env, parts, memory.join("\n"), state.iid, access.maxOut,
+                                 chatId === owner,
+                                 hasAudio ? (env.GEMINI_MODEL_AUDIO || "gemini-3.5-flash-lite") : null);
     reply = out.text;
     newId = out.id || state.iid;
   } catch (err) {
@@ -326,12 +350,14 @@ async function handleMessage(env, msg) {
   const finalText = clean || "مش عارف ليه مردتش. جرّب تبعتها تاني.";
   if (facts.length) {
     for (const fact of facts) if (!memory.includes(`- ${fact}`)) memory.push(`- ${fact}`);
-    await kv.put("memory", JSON.stringify(memory.slice(-60)));
+    await kv.put(memKey, JSON.stringify(memory.slice(-60)));
   }
 
   const voiceMode = (await kv.get(`voice:${chatId}`)) || env.VOICE_REPLY || "voice";
-  const wantsVoice = voiceMode === "always"
+  const wantsVoiceRaw = voiceMode === "always"
     || (voiceMode === "voice" && (msg.voice || msg.audio || msg.video_note));
+  // الفويس للمشتركين بس، وبيتحسب من حصة الفويس اليومية
+  const wantsVoice = wantsVoiceRaw && access.plan === "plus" && (await billing.consume(env, chatId, "voice")).ok;
   if (wantsVoice) {
     // النص يطلع على طول، والصوت بيتجهز في نفس الوقت
     const ttsPromise = ttsMp3(env, finalText).catch(() => null);
@@ -355,7 +381,13 @@ export default {
     const url = new URL(request.url);
 
     if (url.pathname === "/healthz") {
-      return json({ ok: true, model: env.GEMINI_MODEL || "gemini-3.5-flash-lite" });
+      return json({ ok: true, model: env.GEMINI_MODEL || "gemini-3.1-flash-lite",
+                    model_audio: env.GEMINI_MODEL_AUDIO || "gemini-3.5-flash-lite",
+                    tts_model: env.TTS_MODEL || "gemini-3.8-flash-lite-tts",
+                    voice: env.VOICE_ID || "charon",
+                    voice_style: env.VOICE_STYLE || "calm, deep, clear, informative narration",
+                    voice_reply: env.VOICE_REPLY || "voice",
+                    billing: billing.flags(env) });
     }
 
     // فحص داخلي: بيستخدم نفس مسار Gemini ويوري الزمن
@@ -367,9 +399,9 @@ export default {
       try {
         const memory = (await env.STATE.get("memory", "json")) || [];
         const probe = url.searchParams.get("text") || "عامل إيه يا نسر؟ رد في سطر.";
-        const probeParts = /[\u0600-\u06FF]/.test(probe)
-          ? [{ type: "text", text: probe }]
-          : [{ type: "text", text: `[The user's message is not in Arabic. Reply in the same language they used.]\n${probe}` }];
+        const probeParts = looksLikeOtherLanguage(probe)
+          ? [{ type: "text", text: `[The user wrote a full message in another language. Reply in that language.]\n${probe}` }]
+          : [{ type: "text", text: probe }];
         const out = await geminiCall(env, probeParts, memory.join("\n"), null);
         return json({ ok: true, ms: Date.now() - t0, reply: out.text });
       } catch (err) {
@@ -401,6 +433,7 @@ export default {
 
     let update;
     try { update = await request.json(); } catch { return json({ ok: false }, 400); }
+    if (await billing.handleUpdate(env, update)) return json({ ok: true });
     if (update.message) ctx.waitUntil(handleMessage(env, update.message));
     return json({ ok: true });
   },
