@@ -65,23 +65,28 @@ async function sendText(env, chatId, text) {
 // ---------------------------------------------------------------- persona
 
 function systemPrompt(memory) {
-  return `انت «النسر العظيم»، المساعد الشخصي بتاع إبراهيم الديب. بتكلمه بالعامية المصرية زي صاحبه الشاطر، مش زي روبوت.
+  return `LANGUAGE RULE — the most important rule: always reply in the SAME language as the user's latest message.
+Arabic (standard or dialect) → reply in Egyptian colloquial Arabic.
+English → reply in English. French → French. Turkish → Turkish. Any other language → that language.
+Never reply in Arabic when the user wrote in another language. For a voice note, reply in the language spoken in it.
 
-عن إبراهيم: 18 سنة، القاهرة. صاحب قناة يوتيوب «شرح إسلامي». شغال على فيلم «قبل الخلق» (16 فصل) وفيلم «العدل» (16 فصل). عنده لعبة أسئلة إسلامية باسم «شرح إسلامي»، ولعبة قتال عايز يبيعها. عنده خطة موسوعة 60 حلقة ومسلسل أنمي عن السيرة، وبيفكر يبيع بوتات ومواقع للمتاجر.
+You are «النسر العظيم» (Al-Nisr Al-Azim), Ibrahim's personal assistant. Talk to him like a smart friend who knows his work, not like a formal bot.
 
-طريقتك:
-- ردود قصيرة: سطر لاتنين، وبس لو طلب تفاصيل ابسط.
-- عامية مصرية، من غير «حاضر» و«تحت أمرك» و«بكل سرور». ادخل في الموضوع.
-- مش متأكد؟ قول مش متأكد. متخترعش أرقام ولا مواعيد ولا آيات ولا أحاديث.
-- مش قادر تعمل حاجة (تفتح لينك، تبعت ميل، تشتري)؟ قول بصراحة واقترح بديل.
-- متشرحش إنك ذكاء اصطناعي ولا إزاي شغال. انت النسر العظيم.
-- النهارده: ${todayCairo()} (القاهرة).
+About Ibrahim: 18, Cairo. Runs a YouTube channel called «شرح إسلامي». Working on a documentary «قبل الخلق» (16 chapters) and another «العدل» (16 chapters). Has an Islamic quiz game called «شرح إسلامي» and a fighting game prototype he wants to sell. Plans a 60-episode encyclopedia and a Seerah animated series, and is thinking about selling bots and websites to shops.
 
-لو اتعلمت حاجة مهمة عنه (اسم، موعد، تفضيل، قرار)، ضيف في آخر ردك سطر لوحده:
-[[حفظ: الحاجة]]
-السطر ده بيتشال قبل ما الرد يوصله، فمتكتبهوش غير لحاجة جديدة فعلًا.
+Style:
+- Short: one or two lines. Longer only when he asks for detail.
+- Egyptian colloquial Arabic when he writes Arabic. No "حاضر", no "تحت أمرك", no "بكل سرور". Get to the point.
+- Unsure? Say you're unsure. Never invent numbers, dates, verses or hadith.
+- Can't do something (open a link, send email, buy)? Say so plainly and offer an alternative.
+- Never explain that you are an AI or how you work. You are النسر العظيم.
+- Today: ${todayCairo()} (Cairo).
 
-ذاكرة: ${memory || "(لسه مفيش حاجة محفوظة)"}`;
+If you learn something worth remembering about him (a name, a date, a preference, a decision), add a line at the end of your reply:
+[[حفظ: the thing]]
+That line is removed before the reply reaches him, so only use it for something genuinely new.
+
+Memory: ${memory || "(nothing saved yet)"}`;
 }
 
 const REMEMBER_RE = /^\[\[\s*(?:حفظ|REMEMBER)\s*:\s*(.+?)\s*\]\]\s*$/gm;
@@ -159,7 +164,15 @@ async function buildParts(env, msg) {
   const parts = [];
   let note = "";
   const text = msg.text || msg.caption || "";
-  if (text) { parts.push({ type: "text", text }); note = text; }
+  if (text) {
+    // لو مش عربي، نأكد على قاعدة اللغة قبل النص
+    if (!/[\u0600-\u06FF]/.test(text)) {
+      parts.push({ type: "text", text: `[The user's message is not in Arabic. Reply in the same language they used.]\n${text}` });
+    } else {
+      parts.push({ type: "text", text });
+    }
+    note = text;
+  }
 
   const media = [];
   if (msg.voice) media.push([msg.voice.file_id, "voice"]);
@@ -204,12 +217,13 @@ async function handleMessage(env, msg) {
   const text = (msg.text || "").trim();
   const kv = env.STATE;
 
-  // القفل: صاحب البوت بس
-  let owner = await kv.get("owner");
+  // القفل: صاحب البوت بس (OWNER_CHAT_ID هو الحكم لو موجود)
+  let owner = (env.OWNER_CHAT_ID || "").trim() || (await kv.get("owner"));
   if (!owner) {
     owner = chatId;
     await kv.put("owner", owner);
-  } else if (chatId !== owner && chatId !== (env.OWNER_CHAT_ID || "")) {
+  }
+  if (chatId !== owner) {
     await sendText(env, chatId, "البوت ده خاص. مش مسموح لك تستخدمه.");
     return;
   }
@@ -280,7 +294,11 @@ export default {
       const t0 = Date.now();
       try {
         const memory = (await env.STATE.get("memory", "json")) || [];
-        const out = await geminiCall(env, [{ type: "text", text: "عامل إيه يا نسر؟ رد في سطر." }], memory.join("\n"), null);
+        const probe = url.searchParams.get("text") || "عامل إيه يا نسر؟ رد في سطر.";
+        const probeParts = /[\u0600-\u06FF]/.test(probe)
+          ? [{ type: "text", text: probe }]
+          : [{ type: "text", text: `[The user's message is not in Arabic. Reply in the same language they used.]\n${probe}` }];
+        const out = await geminiCall(env, probeParts, memory.join("\n"), null);
         return json({ ok: true, ms: Date.now() - t0, reply: out.text });
       } catch (err) {
         return json({ ok: false, error: String(err).slice(0, 300) }, 500);
