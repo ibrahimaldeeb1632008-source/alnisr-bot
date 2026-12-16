@@ -132,7 +132,9 @@ export async function grant(env, chatId, days, source = "manual", meta = {}) {
   const c = cfg(env);
   const cur = await sub(env, chatId);
   const base = cur.plan === "plus" ? cur.until : Date.now();
-  const until = base + (days || c.days) * 86400 * 1000;
+  const d = Number(days);
+  const safeDays = Number.isFinite(d) && d > 0 ? d : c.days; // ممنوع صفر أو سالب
+  const until = base + safeDays * 86400 * 1000;
   await env.STATE.put(`sub:${chatId}`, JSON.stringify({
     plan: "plus", until, source, since: cur.plan === "plus" ? cur.since || Date.now() : Date.now(), ...meta,
   }));
