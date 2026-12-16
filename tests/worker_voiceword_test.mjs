@@ -1,0 +1,31 @@
+import worker from "../worker/index.js";
+const sent = [];
+const realFetch = globalThis.fetch;
+globalThis.fetch = async (u, i = {}) => {
+  const url = typeof u === "string" ? u : u.url;
+  if (url.includes("api.telegram.org")) {
+    const method = url.split("/").pop();
+    let b = {}; try { b = i.body instanceof FormData ? {} : JSON.parse(i.body || "{}"); } catch {}
+    sent.push({ method, text: b.text, to: b.chat_id });
+    return Response.json({ ok: true, result: { message_id: 1 } });
+  }
+  return realFetch(u, i);
+};
+const store = new Map();
+const env = { TELEGRAM_BOT_TOKEN: process.env.TELEGRAM_BOT_TOKEN, GEMINI_API_KEY: process.env.GEMINI_API_KEY,
+  WEBHOOK_SECRET: "s", OWNER_CHAT_ID: "555", PAYWALL_ENABLED: "on", VODAFONE_CASH_NUMBER: "01021038392",
+  GEMINI_MODEL: "gemini-3.1-flash-lite", VOICE_REPLY: "voice", VOICE_ID: "charon",
+  TTS_MODEL: "gemini-3.8-flash-lite-tts", FREE_DAILY_MESSAGES: "10", PLUS_DAILY_MESSAGES: "60",
+  PLUS_DAILY_VOICE: "3", VOICE_GLOBAL_DAILY: "10",
+  STATE: { get: async (k, t) => { const v = store.get(k); return v === undefined ? null : (t === "json" ? JSON.parse(v) : v); },
+           put: async (k, v) => { store.set(k, v); }, delete: async (k) => { store.delete(k); } } };
+async function push(chatId, text) {
+  sent.length = 0; const p = [];
+  await worker.fetch(new Request("https://x/webhook", { method: "POST", headers: { "content-type": "application/json", "x-telegram-bot-api-secret-token": "s" },
+    body: JSON.stringify({ update_id: Math.random(), message: { message_id: Math.random() * 1e6 | 0, chat: { id: chatId }, text } }) }), env, { waitUntil: (x) => p.push(x) });
+  await Promise.all(p);
+  console.log(`--- "${text}" (chat ${chatId}):`, JSON.stringify(sent.map((s) => [s.method, (s.text || "").slice(0, 120)])));
+}
+await push(555, "فويس");
+await push(555, "عايز فويس");
+await push(999, "فويس");
