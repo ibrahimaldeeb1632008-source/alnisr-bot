@@ -268,7 +268,9 @@ async function groqChat(env, parts, memory, maxOut = MAX_OUT, isOwner = true, mo
 const RELIGIOUS_RE = /(دين|فتوى|حديث|سنة|قرآن|قران|آية|ايه في سورة|تفسير|حكم|حرام|حلال|صلاة|زكاة|صيام|حج|عمرة|مذهب|شيخ|صحابة|نبي|الرسول|الجن|الملائكة|قيامة|جنة|نار|دعاء)/;
 const HARD_RE = /(قارن|مقارنة|الفرق بين|ايهما|أيهما|لماذا|حلل|تحليل|خطة|استراتيجية|احسب|معادلة|احتمال|استنتج|ناقش|اشرح بالتفصيل)/;
 
-function routeModels(env, text) {
+const MODEL_LABELS = { auto: "تلقائي (حسب السؤال)", fast: "سريع", strong: "أقوى" };
+
+function routeModels(env, text, pref = "auto") {
   const fast = env.GEMINI_MODEL || "gemini-3.1-flash-lite";
   const strong = env.GEMINI_MODEL_STRONG || "gemini-3.6-flash";
   const fb = env.GEMINI_MODEL_FALLBACK || "gemini-3.8-flash";
@@ -276,13 +278,16 @@ function routeModels(env, text) {
   const g2 = `groq:${env.GROQ_MODEL_2 || "openai/gpt-oss-120b"}`;
   const t = String(text || "");
   const hard = t.length > 220 || RELIGIOUS_RE.test(t) || HARD_RE.test(t);
-  const order = hard ? [strong, fast, fb, g1, g2] : [fast, strong, fb, g1, g2];
-  return { order, hard, strong, fast };
+  let order;
+  if (pref === "strong") order = [strong, fast, fb, g1, g2];
+  else if (pref === "fast") order = [fast, strong, fb, g1, g2];
+  else order = hard ? [strong, fast, fb, g1, g2] : [fast, strong, fb, g1, g2];
+  return { order, hard, strong, fast, pref };
 }
 
-async function answerWithChain(env, parts, memory, prevId, maxOut, isOwner, text, audioModel = null) {
+async function answerWithChain(env, parts, memory, prevId, maxOut, isOwner, text, audioModel = null, pref = "auto") {
   const hasMedia = parts.some((p) => p.type !== "text");
-  const { order: base, hard } = routeModels(env, text);
+  const { order: base, hard } = routeModels(env, text, pref);
   // الرسايل الصوتية/الصور محتاجة موديل بيشوف ويسمع، فبيتقدم على غيره
   const order = audioModel && hasMedia
     ? [audioModel, ...base.filter((m) => !m.startsWith("groq:"))]
@@ -294,7 +299,7 @@ async function answerWithChain(env, parts, memory, prevId, maxOut, isOwner, text
         ? await groqChat(env, parts, memory, maxOut, isOwner, m.slice(5))
         : await geminiCall(env, parts, memory, prevId, maxOut, isOwner, m);
       if (out && out.text) {
-        if (CAPTURE) CAPTURE.push(`[موديل: ${m}${hard ? " (صعب)" : " (بسيط)"}${errors.length ? ` بعد ${errors.length} فشل: ${errors.join(" ; ")}` : ""}]`);
+        if (CAPTURE) CAPTURE.push(`[موديل: ${m}${pref !== "auto" ? ` (اختيار المستخدم: ${pref})` : hard ? " (صعب)" : " (بسيط)"}${errors.length ? ` بعد ${errors.length} فشل: ${errors.join(" ; ")}` : ""}]`);
         return { ...out, model: m, hard, tried: errors.length };
       }
     } catch (e) {
@@ -515,7 +520,7 @@ const LINK_FAIL = "اللينك مش مفتوح معايا، ممكن تبعتل
 
 // ---------------------------------------------------------------- handler
 
-const HELP = "أنا النسر العظيم، مساعدك الشخصي هنا.\nابعتلي أي حاجة: كلام، صورة، أو فويس وأنا أرد عليك.\n\n/new — نبدأ كلام من الأول\n/voice — الفويس: على كل رسالة / على الفويس بس / مقفول\n/subscribe — الاشتراك والدفع\n/mystatus — حدودك النهاردة\n/help — الرسالة دي";
+const HELP = "أنا النسر العظيم، مساعدك الشخصي هنا.\nابعتلي أي حاجة: كلام، صورة، أو فويس وأنا أرد عليك.\n\n/new — نبدأ كلام من الأول\n/voice — الفويس: على كل رسالة / على الفويس بس / مقفول\n/model — تختار الموديل (تلقائي / سريع / أقوى)\n/subscribe — الاشتراك والدفع\n/mystatus — حدودك النهاردة\n/help — الرسالة دي";
 
 async function handleMessage(env, msg) {
   const chatId = String(msg?.chat?.id || "");
@@ -571,6 +576,29 @@ async function handleMessage(env, msg) {
     const key = `seen:${chatId}:${msg.message_id}`;
     if (await kv.get(key)) return;
     await kv.put(key, "1", { expirationTtl: 86400 });
+  }
+
+  if (text.startsWith("/model") || /^\s*(موديل|الموديل|غير الموديل|change model)\s*$/i.test(text)) {
+    const cur = (await kv.get(`model:${chatId}`)) || "auto";
+    const kb = {
+      inline_keyboard: [[
+        { text: `${cur === "auto" ? "✅ " : ""}تلقائي (حسب السؤال)`, callback_data: "model:auto" },
+      ], [
+        { text: `${cur === "fast" ? "✅ " : ""}سريع (أسرع رد)`, callback_data: "model:fast" },
+        { text: `${cur === "strong" ? "✅ " : ""}أقوى (أعلى جودة)`, callback_data: "model:strong" },
+      ]],
+    };
+    if (CAPTURE) {
+      CAPTURE.push(`الموديل الحالي: ${MODEL_LABELS[cur] || MODEL_LABELS.auto}\nاختار اللي تحبه:`);
+      CAPTURE.push(`[أزرار: ${kb.inline_keyboard.flat().map((b) => `${b.text} → ${b.callback_data}`).join(" | ")}]`);
+    } else {
+      await tg(env, "sendMessage", {
+        chat_id: chatId,
+        text: `الموديل الحالي: ${MODEL_LABELS[cur] || MODEL_LABELS.auto}\nاختار اللي تحبه:`,
+        reply_markup: kb,
+      });
+    }
+    return;
   }
 
   if (text.startsWith("/start")) {
@@ -651,9 +679,10 @@ async function handleMessage(env, msg) {
   let newId = state.iid;
   try {
     const hasAudio = parts.some((p) => p.type === "audio");
+    const pref = (await kv.get(`model:${chatId}`)) || "auto";
     const out = await answerWithChain(env, parts, memory.join("\n"), state.iid, access.maxOut,
                                  chatId === owner, text,
-                                 hasAudio ? (env.GEMINI_MODEL_AUDIO || "gemini-3.5-flash-lite") : null);
+                                 hasAudio ? (env.GEMINI_MODEL_AUDIO || "gemini-3.5-flash-lite") : null, pref);
     reply = out.text;
     newId = out.id || state.iid;
   } catch (err) {
@@ -795,6 +824,37 @@ export default {
       }
     }
 
+    if (url.pathname === "/cbtest") {
+      if (env.WEBHOOK_SECRET && request.headers.get("x-secret") !== env.WEBHOOK_SECRET) return json({ ok: false }, 403);
+      const q = url.searchParams;
+      const chat = q.get("chat") || "mt-1";
+      const update = {
+        update_id: 1,
+        callback_query: {
+          id: "cb-test",
+          from: { id: Number(chat) || chat },
+          message: { message_id: 42, chat: { id: Number(chat) || chat } },
+          data: q.get("data") || "model:auto",
+        },
+      };
+      CAPTURE = [];
+      const handled = update.callback_query.data.startsWith("model:")
+        ? (await (async () => {
+            const cb = update.callback_query;
+            const chatId = String(cb.message?.chat?.id || cb.from?.id || "");
+            const pref = String(cb.data).slice(6);
+            if (MODEL_LABELS[pref]) {
+              await env.STATE.put(`model:${chatId}`, pref);
+              CAPTURE.push(`تم التبديل ✅ الموديل بقى: ${MODEL_LABELS[pref]}\nهتشتغل بيه من أول رسالة جاية.`);
+            }
+            return true;
+          })())
+        : false;
+      const out = CAPTURE; CAPTURE = null;
+      const stored = await env.STATE.get(`model:${chat}`);
+      return json({ ok: true, handled, stored, sent: out });
+    }
+
     if (url.pathname === "/crontest") {
       if (env.WEBHOOK_SECRET && request.headers.get("x-secret") !== env.WEBHOOK_SECRET) {
         return json({ ok: false }, 403);
@@ -847,6 +907,34 @@ export default {
     if (typeof bare === "string" && /^\s*(subscribe|subscription|اشتراك|باقات|الاشتراك)\s*$/i.test(bare)) {
       update.message.text = "/subscribe";
     }
+    if (update.callback_query && String(update.callback_query.data || "").startsWith("model:")) {
+      const cb = update.callback_query;
+      const chatId = String(cb.message?.chat?.id || cb.from?.id || "");
+      const pref = String(cb.data).slice(6);
+      if (MODEL_LABELS[pref]) {
+        await env.STATE.put(`model:${chatId}`, pref);
+        await tg(env, "answerCallbackQuery", { callback_query_id: cb.id, text: `تم: ${MODEL_LABELS[pref]}` });
+        const kb = {
+          inline_keyboard: [[
+            { text: `${pref === "auto" ? "✅ " : ""}تلقائي (حسب السؤال)`, callback_data: "model:auto" },
+          ], [
+            { text: `${pref === "fast" ? "✅ " : ""}سريع (أسرع رد)`, callback_data: "model:fast" },
+            { text: `${pref === "strong" ? "✅ " : ""}أقوى (أعلى جودة)`, callback_data: "model:strong" },
+          ]],
+        };
+        if (CAPTURE) {
+          CAPTURE.push(`تم التبديل ✅ الموديل بقى: ${MODEL_LABELS[pref]}\nهتشتغل بيه من أول رسالة جاية.`);
+        } else if (cb.message?.message_id) {
+          await tg(env, "editMessageText", {
+            chat_id: chatId, message_id: cb.message.message_id,
+            text: `تم التبديل ✅ الموديل بقى: ${MODEL_LABELS[pref]}\nهتشتغل بيه من أول رسالة جاية.`,
+            reply_markup: kb,
+          });
+        }
+      }
+      return json({ ok: true });
+    }
+
     if (await billing.handleUpdate(env, update)) return json({ ok: true });
     if (update.message) ctx.waitUntil(handleMessage(env, update.message));
     return json({ ok: true });
