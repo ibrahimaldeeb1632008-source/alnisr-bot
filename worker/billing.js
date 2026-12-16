@@ -45,10 +45,11 @@ const num = (v, d) => (v === undefined || v === null || v === "" ? d : Number(v)
 export function cfg(env) {
   return {
     on: String(env.PAYWALL_ENABLED || "off").toLowerCase() === "on",
-    freeDaily: num(env.FREE_DAILY_MESSAGES, 10),
+    freeDaily: num(env.FREE_DAILY_MESSAGES, 100),
     freeMaxOut: num(env.FREE_MAX_OUT, 120),
     plusDaily: num(env.PLUS_DAILY_MESSAGES, 5000), // سقف أمان ضد السبام بس، مش حد فعلي
     plusVoiceDaily: num(env.PLUS_DAILY_VOICE, 3),
+    freeVoiceDaily: num(env.FREE_DAILY_VOICE, 3),
     plusMaxOut: num(env.PLUS_MAX_OUT, 300),
     // سقف الفويس لكل الناس في اليوم: الخطة المجانية عند جوجل بتسمح بـ10 طلبات TTS في اليوم
     voiceGlobalDaily: num(env.VOICE_GLOBAL_DAILY, 10),
@@ -177,7 +178,7 @@ export async function limits(env, chatId) {
   return {
     plan: plus ? "plus" : "free",
     daily: plus ? c.plusDaily : c.freeDaily,
-    voiceDaily: plus ? c.plusVoiceDaily : 0,
+    voiceDaily: plus ? c.plusVoiceDaily : c.freeVoiceDaily,
     maxOut: plus ? c.plusMaxOut : c.freeMaxOut,
   };
 }
@@ -251,7 +252,7 @@ const PAY = (c) => {
 *الباقات:*
 ${plansLines}
 
-*المجاني:* ${c.freeDaily} رسالة في اليوم، من غير فويس، وردود قصيرة.
+*المجاني:* ${c.freeDaily} رسالة في اليوم، وفويس حسب المتاح في اليوم، وردود قصيرة.
 *النسر+:* مفيش حد على عدد الرسايل (فيه سقف أمان عالي جدًا ضد السبام بس)، والردود أطول، والفويس متاح حسب المتوفر في اليوم (صوت واحد ثابت للجميع، ولسه بيتظبط).
 
 *طريقة الدفع:*
@@ -314,7 +315,7 @@ async function cmdStatus(env, chatId) {
     await send(env, chatId, `النسر+ شغال لحد ${arDate(st.until)} — مفيش حدود ✅\n(فاضل ${arNum(daysLeft(st.until))} يوم على آخر الاشتراك)\nالفويس النهاردة: ${st.voiceLeft}.`);
     return;
   }
-  await send(env, chatId, `النسخة المجانية: فاضل النهاردة ${st.textLeft} من ${st.textLimit} رسالة.\nفويس: مش متاح في المجاني.\nللاشتراك: قولي «عايز أشترك» وأنا أوريك الباقات.`);
+  await send(env, chatId, `النسخة المجانية: فاضل النهاردة ${st.textLeft} من ${st.textLimit} رسالة.\nالفويس: حسب المتاح في اليوم — لو الحصة فيها مكان هيرد صوت، وإلا هيرد كتابة.\nعايز حدود أعلى؟ قولي «عايز أشترك» وأنا أوريك الباقات.`);
 }
 
 async function startVodafone(env, chatId, plan) {
