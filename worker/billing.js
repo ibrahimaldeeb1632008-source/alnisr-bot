@@ -1,0 +1,440 @@
+/**
+ * billing.js — بوابة اشتراك «النسر العظيم» (تليجرام + فودافون كاش + تليجرام ستارز)
+ *
+ * كل حاجة مقفولة افتراضيًا: PAYWALL_ENABLED=off يعني البوت يشتغل زي ما هو
+ * (صاحب البوت بس). أول ما يتحول لـ on، البوت يفتح للناس بنظام:
+ *   مجاني: عدد رسائل محدود في اليوم، بدون فويس، ردود قصيرة.
+ *   النسر+ (مدفوع): رسائل أكتر + فويس + ردود أطول.
+ *
+ * الدفع:
+ *   - فودافون كاش: تحويل يدوي، والمستخدم يضغط «حوّلت»، وصاحب البوت يوافق بزر.
+ *   - تليجرام ستارز: فاتورة داخل تليجرام (currency XTR) وتتفعل لوحدها بعد الدفع.
+ *
+ * مفيش أي سر أو مفتاح هنا؛ كل الإعدادات من env الـWorker.
+ */
+
+const TG = (env) => `https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}`;
+
+async function tg(env, method, payload) {
+  try {
+    const res = await fetch(`${TG(env)}/${method}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    return await res.json();
+  } catch {
+    return { ok: false };
+  }
+}
+
+async function send(env, chatId, text, extra = {}) {
+  return tg(env, "sendMessage", {
+    chat_id: chatId,
+    text,
+    disable_web_page_preview: true,
+    ...extra,
+  });
+}
+
+// ---------------------------------------------------------------- config
+
+const num = (v, d) => (v === undefined || v === null || v === "" ? d : Number(v));
+
+export function cfg(env) {
+  return {
+    on: String(env.PAYWALL_ENABLED || "off").toLowerCase() === "on",
+    freeDaily: num(env.FREE_DAILY_MESSAGES, 10),
+    freeMaxOut: num(env.FREE_MAX_OUT, 120),
+    plusDaily: num(env.PLUS_DAILY_MESSAGES, 60),
+    plusVoiceDaily: num(env.PLUS_DAILY_VOICE, 3),
+    plusMaxOut: num(env.PLUS_MAX_OUT, 300),
+    // سقف الفويس لكل الناس في اليوم: الخطة المجانية عند جوجل بتسمح بـ10 طلبات TTS في اليوم
+    voiceGlobalDaily: num(env.VOICE_GLOBAL_DAILY, 10),
+    priceEgp: num(env.PRICE_EGP, 100),
+    priceStars: num(env.PRICE_STARS, 200),
+    starsEnabled: String(env.STARS_ENABLED || "off").toLowerCase() === "on",
+    vfNumber: String(env.VODAFONE_CASH_NUMBER || "").trim(),
+    support: String(env.SUPPORT_CONTACT || "").trim(),
+    days: num(env.SUB_DAYS, 30),
+  };
+}
+
+/** حالة البوابة للتشخيص (/healthz) — من غير أي أسرار. */
+export function flags(env) {
+  const c = cfg(env);
+  return {
+    paywall: c.on ? "on" : "off",
+    free_daily_messages: c.freeDaily,
+    free_max_out: c.freeMaxOut,
+    plus_daily_messages: c.plusDaily,
+    plus_daily_voice: c.plusVoiceDaily,
+    plus_max_out: c.plusMaxOut,
+    voice_global_daily: c.voiceGlobalDaily,
+    price_egp: c.priceEgp,
+    price_stars: c.priceStars,
+    stars: c.starsEnabled ? "on" : "off",
+    vodafone_cash_set: Boolean(c.vfNumber),
+    sub_days: c.days,
+  };
+}
+
+// ---------------------------------------------------------------- helpers
+
+function cairoDay(d = new Date()) {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Africa/Cairo",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(d);
+}
+
+function arDate(ts) {
+  return new Intl.DateTimeFormat("ar-EG", {
+    timeZone: "Africa/Cairo",
+    day: "numeric",
+    month: "long",
+    year: "numeric",
+  }).format(new Date(ts));
+}
+
+async function ownerOf(env) {
+  const fromEnv = (env.OWNER_CHAT_ID || "").trim();
+  if (fromEnv) return fromEnv;
+  return (await env.STATE.get("owner")) || "";
+}
+
+/** الاشتراك المخزّن للمستخدم، مع تطهير المنتهي. */
+export async function sub(env, chatId) {
+  const rec = (await env.STATE.get(`sub:${chatId}`, "json")) || null;
+  if (!rec || !rec.until || rec.until < Date.now()) return { plan: "free", until: 0, source: rec?.source || "" };
+  return rec;
+}
+
+export async function isPlus(env, chatId) {
+  return (await sub(env, chatId)).plan === "plus";
+}
+
+/** يفعّل/يمدد الاشتراك. بيرجع التاريخ الجديد. */
+export async function grant(env, chatId, days, source = "manual", meta = {}) {
+  const c = cfg(env);
+  const cur = await sub(env, chatId);
+  const base = cur.plan === "plus" ? cur.until : Date.now();
+  const until = base + (days || c.days) * 86400 * 1000;
+  await env.STATE.put(`sub:${chatId}`, JSON.stringify({
+    plan: "plus", until, source, since: cur.plan === "plus" ? cur.since || Date.now() : Date.now(), ...meta,
+  }));
+  return until;
+}
+
+export async function revoke(env, chatId) {
+  await env.STATE.delete(`sub:${chatId}`);
+}
+
+/** حدود المستخدم اليوم. */
+export async function limits(env, chatId) {
+  const c = cfg(env);
+  const owner = await ownerOf(env);
+  // صاحب البوت مش هيتقفل عليه البوت بسبب عدّاد
+  if (chatId === owner) {
+    return { plan: "plus", daily: 1000, voiceDaily: 20, maxOut: 600, owner: true };
+  }
+  const plus = await isPlus(env, chatId);
+  return {
+    plan: plus ? "plus" : "free",
+    daily: plus ? c.plusDaily : c.freeDaily,
+    voiceDaily: plus ? c.plusVoiceDaily : 0,
+    maxOut: plus ? c.plusMaxOut : c.freeMaxOut,
+  };
+}
+
+async function used(env, chatId, kind) {
+  const v = await env.STATE.get(`use:${cairoDay()}:${chatId}:${kind}`);
+  return Number(v || 0);
+}
+
+/** يستهلك رسالة/فويس من حصة اليوم. kind = "text" | "voice". */
+export async function consume(env, chatId, kind = "text") {
+  const c = cfg(env);
+  const lim = await limits(env, chatId);
+  const cap = kind === "voice" ? lim.voiceDaily : lim.daily;
+  const key = `use:${cairoDay()}:${chatId}:${kind}`;
+  const now = await used(env, chatId, kind);
+  if (cap <= 0 || now >= cap) {
+    return { ok: false, used: now, limit: cap, plan: lim.plan, kind, reason: "user" };
+  }
+  // سقف الفويس العام: مفيش معنى نبيع فويس أكتر من اللي جوجل بتسمح بيه في اليوم
+  if (kind === "voice") {
+    const gKey = `use:${cairoDay()}:__all__:voice`;
+    const gNow = Number((await env.STATE.get(gKey)) || 0);
+    if (gNow >= c.voiceGlobalDaily) {
+      return { ok: false, used: now, limit: cap, plan: lim.plan, kind, reason: "global" };
+    }
+    await env.STATE.put(gKey, String(gNow + 1), { expirationTtl: 90000 });
+  }
+  await env.STATE.put(key, String(now + 1), { expirationTtl: 90000 });
+  return { ok: true, used: now + 1, limit: cap, plan: lim.plan, kind };
+}
+
+/** ملخص حالة المستخدم. */
+export async function status(env, chatId) {
+  const lim = await limits(env, chatId);
+  const s = await sub(env, chatId);
+  return {
+    plan: lim.plan,
+    until: s.until || 0,
+    textLeft: Math.max(0, lim.daily - (await used(env, chatId, "text"))),
+    voiceLeft: Math.max(0, lim.voiceDaily - (await used(env, chatId, "voice"))),
+    textLimit: lim.daily,
+    voiceLimit: lim.voiceDaily,
+  };
+}
+
+// ---------------------------------------------------------------- texts
+
+const PAY = (c) => {
+  const starsLine = c.starsEnabled
+    ? `\n2) تليجرام ستارز — ${c.priceStars} ⭐ من جوّه تليجرام.`
+    : "";
+  return `💳 *اشتراك النسر+* — ${c.priceEgp} جنيه / ${c.days} يوم
+
+*المجاني:* ${c.freeDaily} رسالة في اليوم، من غير فويس، ردود قصيرة.
+*النسر+:* ${c.plusDaily} رسالة في اليوم، فويس ${c.plusVoiceDaily} مرات في اليوم، وردود أطول.
+
+طريقة الدفع:
+${c.vfNumber ? `1) فودافون كاش — حوّل ${c.priceEgp} جنيه على الرقم ده:\n\n\`${c.vfNumber}\`\n\nوبعد التحويل اضغط «حوّلت ✅» تحت، وأنا أفعّلك.` : "1) فودافون كاش — لسه مش متظبط."}${starsLine}`;
+};
+
+const UPGRADE_HINT = "خلصت رسايل النهاردة في النسخة المجانية. بكرة ترجع، أو اشترك في النسر+ وكمل على طول: /subscribe";
+
+// تليجرام بيطلب وجود /terms و/support قبل ما تشتغل البيع فعليًا
+const TERMS = (c) => `الشروط — اشتراك النسر+
+
+• الاشتراك ${c.days} يوم مقابل ${c.priceEgp} جنيه (أو ${c.priceStars} ⭐)، ومش بيتجدد تلقائيًا: انت اللي بتجدد بنفسك.
+• الخدمة مساعد ذكاء اصطناعي: الردود ممكن تغلط، ومتاخدهاش كفتوى أو نصيحة طبية أو قانونية.
+• اللي بيستخدم البوت مسؤوليته هو عن كلامه، وممنوع أي استخدام مخالف للقانون.
+• لو الخدمة وقفت من عندنا، بيرجعلك الجزء المتبقي من المدة.
+• مش بنبيع بياناتك ولا بنشاركها.
+• تليجرام مش مسؤول عن أي مشتريات جوه البوت؛ الدعم عندنا إحنا.`;
+
+const SUPPORT = (c) => (c.support
+  ? `للشكاوى أو مشكلة في الدفع: ${c.support}`
+  : "للشكاوى أو مشكلة في الدفع: كلّم صاحب البوت على تليجرام.");
+
+// ---------------------------------------------------------------- commands
+
+async function cmdSubscribe(env, chatId) {
+  const c = cfg(env);
+  const s = await sub(env, chatId);
+  if (s.plan === "plus") {
+    await send(env, chatId, `انت مشترك في النسر+ لحد ${arDate(s.until)} ✅\n/subscribe بيوريك الحالة، و/mystatus برضه.`);
+    return;
+  }
+  const rows = [];
+  if (c.vfNumber) rows.push([{ text: "حوّلت ✅", callback_data: "pay:sent" }]);
+  if (c.starsEnabled) rows.push([{ text: `تليجرام ستارز ${c.priceStars} ⭐`, callback_data: "pay:stars" }]);
+  if (!rows.length) {
+    await send(env, chatId, "الدفع لسه مش متظبط. كلّمني بعد شوية.");
+    return;
+  }
+  await send(env, chatId, PAY(c), { parse_mode: "Markdown", reply_markup: { inline_keyboard: rows } });
+}
+
+async function cmdStatus(env, chatId) {
+  const st = await status(env, chatId);
+  const c = cfg(env);
+  if (!c.on) {
+    await send(env, chatId, "البوابة مقفولة دلوقتي، البوت شغال من غير حدود.");
+    return;
+  }
+  if (chatId === (await ownerOf(env))) {
+    await send(env, chatId, `انت صاحب البوت، مفيش حدود عليك ✅\nالنهاردة استخدمت: ${st.textLimit - st.textLeft} رسالة، و${st.voiceLimit - st.voiceLeft} فويس.`);
+    return;
+  }
+  if (st.plan === "plus") {
+    await send(env, chatId, `النسر+ شغال لحد ${arDate(st.until)} ✅\nفاضل النهاردة: ${st.textLeft} رسالة، و${st.voiceLeft} فويس.`);
+    return;
+  }
+  await send(env, chatId, `النسخة المجانية: فاضل النهاردة ${st.textLeft} من ${st.textLimit} رسالة.\nفويس: مش متاح في المجاني.\nللاشتراك: /subscribe`);
+}
+
+async function startVodafone(env, chatId) {
+  const c = cfg(env);
+  if (!c.vfNumber) {
+    await send(env, chatId, "الدفع بفودافون كاش لسه مش متظبط. جرّب تليجرام ستارز.");
+    return;
+  }
+  await send(env, chatId, `حوّل *${c.priceEgp} جنيه* على فودافون كاش:\n\n\`${c.vfNumber}\`\n\nبعد التحويل ارجع هنا واضغط الزر. الفلوس بتروح لصاحب البوت مباشرة، ومفيش أي عمولة زيادة.`, {
+    parse_mode: "Markdown",
+    reply_markup: { inline_keyboard: [[{ text: "حوّلت ✅", callback_data: "pay:sent" }]] },
+  });
+}
+
+async function askOwnerToApprove(env, chatId, who) {
+  const owner = await ownerOf(env);
+  if (!owner) return;
+  const c = cfg(env);
+  const label = who?.username ? `@${who.username}` : (who?.first_name || "مستخدم");
+  await send(env, owner, `💰 طلب اشتراك جديد\n\n${label} (id ${chatId})\nبيقول حوّل ${c.priceEgp} جنيه فودافون كاش.\n\nاتأكد من المحفظة الأول، وبعدين وافق:`, {
+    reply_markup: {
+      inline_keyboard: [[
+        { text: "✅ موافقة", callback_data: `ok:${chatId}` },
+        { text: "❌ رفض", callback_data: `no:${chatId}` },
+      ]],
+    },
+  });
+  await env.STATE.put(`pending:${chatId}`, JSON.stringify({ at: Date.now(), who: label }), { expirationTtl: 86400 * 7 });
+}
+
+async function starsInvoice(env, chatId) {
+  const c = cfg(env);
+  if (!c.starsEnabled) {
+    await send(env, chatId, "الدفع بستارز مش متاح دلوقتي. استخدم فودافون كاش.");
+    return;
+  }
+  const payload = `sub:${c.days}:${chatId}:${Date.now()}`;
+  const out = await tg(env, "sendInvoice", {
+    chat_id: chatId,
+    title: `النسر+ — ${c.days} يوم`,
+    description: `${c.plusDaily} رسالة في اليوم + فويس ${c.plusVoiceDaily} مرة + ردود أطول.`,
+    payload,
+    provider_token: "",
+    currency: "XTR",
+    prices: [{ label: `اشتراك ${c.days} يوم`, amount: c.priceStars }],
+  });
+  if (!out?.ok) {
+    await send(env, chatId, "مش قادر أطلع فاتورة ستارز دلوقتي. جرّب فودافون كاش أو كلّمني بعد شوية.");
+  }
+}
+
+// ---------------------------------------------------------------- updates
+
+/**
+ * بيتعامل مع التحديثات الخاصة بالدفع. بيرجع true لو التحديث اتعالج هنا
+ * (يعني مش لازم يروح للمحادثة العادية).
+ */
+export async function handleUpdate(env, update) {
+  const c = cfg(env);
+
+  // 1) تأكيد الدفع قبل الخصم (تليجرام لازم ياخد رد في 10 ثواني)
+  if (update.pre_checkout_query) {
+    const q = update.pre_checkout_query;
+    const ok = c.starsEnabled && String(q.invoice_payload || "").startsWith("sub:") && q.currency === "XTR";
+    await tg(env, "answerPreCheckoutQuery", {
+      pre_checkout_query_id: q.id,
+      ok,
+      error_message: ok ? undefined : "الفاتورة دي مش بتاعت اشتراك النسر+.",
+    });
+    return true;
+  }
+
+  // 2) الدفع تم
+  const sp = update.message?.successful_payment;
+  if (sp) {
+    const chatId = String(update.message.chat.id);
+    const chargeId = sp.telegram_payment_charge_id || "";
+    const seen = chargeId ? await env.STATE.get(`pay:${chargeId}`) : null;
+    if (!seen) {
+      const days = Number(String(sp.invoice_payload || "").split(":")[1]) || c.days;
+      const until = await grant(env, chatId, days, "stars", { charge_id: chargeId, stars: sp.total_amount });
+      if (chargeId) await env.STATE.put(`pay:${chargeId}`, "1");
+      await send(env, chatId, `تم الدفع ✅ النسر+ اتفعّل لحد ${arDate(until)}. استمتع.`);
+      const owner = await ownerOf(env);
+      if (owner) {
+        await send(env, owner, `⭐ اشتراك مدفوع بستارز: ${sp.total_amount} ⭐ من ${chatId} لحد ${arDate(until)}.`);
+      }
+    }
+    return true;
+  }
+
+  // 3) الأزرار
+  if (update.callback_query) {
+    const cb = update.callback_query;
+    const data = String(cb.data || "");
+    const fromId = String(cb.from?.id || "");
+    const owner = await ownerOf(env);
+    await tg(env, "answerCallbackQuery", { callback_query_id: cb.id });
+
+    if (data === "pay:vf") { await startVodafone(env, fromId); return true; }
+    if (data === "pay:sent") {
+      await askOwnerToApprove(env, fromId, cb.from);
+      await send(env, fromId, "تمام، بلّغت صاحب البوت. أول ما يتأكد من التحويل هيقولك ✅");
+      return true;
+    }
+    if (data === "pay:stars") { await starsInvoice(env, fromId); return true; }
+
+    if (data.startsWith("ok:") || data.startsWith("no:")) {
+      if (fromId !== owner) { await send(env, fromId, "الزرار ده لصاحب البوت بس."); return true; }
+      const target = data.slice(3);
+      if (data.startsWith("ok:")) {
+        const until = await grant(env, target, c.days, "vodafone");
+        await env.STATE.delete(`pending:${target}`);
+        await send(env, target, `تم التفعيل ✅ النسر+ شغال لحد ${arDate(until)}.`);
+        await send(env, owner, `اتفعّل: ${target} لحد ${arDate(until)}.`);
+      } else {
+        await env.STATE.delete(`pending:${target}`);
+        await send(env, target, "الطلب اتقفل. لو حوّلت فعلاً كلّم صاحب البوت.");
+      }
+      return true;
+    }
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * بوابة الدخول والأوامر. بترجع {allowed, plan, maxOut} أو {allowed:false}
+ * لو المستخدم مش مسموح له (والبوابة مقفولة = صاحب البوت بس زي الأول).
+ */
+export async function checkAccess(env, msg) {
+  const chatId = String(msg?.chat?.id || "");
+  const text = (msg.text || "").trim();
+  const owner = await ownerOf(env);
+  const c = cfg(env);
+  const isOwner = chatId === owner;
+
+  if (text.startsWith("/whoami")) {
+    await send(env, chatId, `chat_id بتاعك: ${chatId}\nصاحب البوت: ${chatId === owner ? "أيوه" : "لأ"}`);
+    return { allowed: false, handled: true };
+  }
+  if (text.startsWith("/terms")) { await send(env, chatId, TERMS(c)); return { allowed: false, handled: true }; }
+  if (text.startsWith("/support")) { await send(env, chatId, SUPPORT(c)); return { allowed: false, handled: true }; }
+  if (text.startsWith("/subscribe")) { await cmdSubscribe(env, chatId); return { allowed: false, handled: true }; }
+  if (text.startsWith("/mystatus")) { await cmdStatus(env, chatId); return { allowed: false, handled: true }; }
+  if (text.startsWith("/plans")) { await cmdSubscribe(env, chatId); return { allowed: false, handled: true }; }
+
+  if (isOwner) {
+    if (text.startsWith("/grant") || text.startsWith("/revoke")) {
+      const parts = text.split(/\s+/);
+      const target = (parts[1] || "").replace(/[^\d-]/g, "");
+      if (!target) { await send(env, chatId, "استخدم: /grant <chat_id> [أيام]  أو  /revoke <chat_id>"); return { allowed: false, handled: true }; }
+      if (text.startsWith("/grant")) {
+        const days = Number(parts[2]) || c.days;
+        const until = await grant(env, target, days, "manual");
+        await send(env, chatId, `اتفعّل ${target} لحد ${arDate(until)}.`);
+        await send(env, target, `تم التفعيل ✅ النسر+ شغال لحد ${arDate(until)}.`);
+      } else {
+        await revoke(env, target);
+        await send(env, chatId, `اتقفل اشتراك ${target}.`);
+      }
+      return { allowed: false, handled: true };
+    }
+  }
+
+  if (!c.on) {
+    // البوابة مقفولة: نفس سلوك البوت القديم بالحرف — صاحب البوت بس.
+    if (!isOwner) {
+      await send(env, chatId, "البوت ده خاص. مش مسموح لك تستخدمه.");
+      return { allowed: false };
+    }
+    return { allowed: true, plan: "plus", maxOut: 0 };
+  }
+
+  const lim = await limits(env, chatId);
+  return { allowed: true, plan: lim.plan, maxOut: lim.maxOut };
+}
+
+export const billing = { cfg, flags, handleUpdate, checkAccess, consume, status, grant, revoke, sub, isPlus, limits };
+export default billing;
