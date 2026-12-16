@@ -295,6 +295,59 @@ async function startVodafone(env, chatId, plan) {
   });
 }
 
+export async function setAwaiting(env, chatId, plan) {
+  await env.STATE.put(`awaiting:${chatId}`, JSON.stringify({
+    plan: plan.id, egp: plan.egp, label: plan.label, at: Date.now(),
+  }), { expirationTtl: 86400 * 3 });
+}
+
+/** بيرجع true لو الرسالة دي كانت جزء من استلام الإيصال (فمتكملش للموديل). */
+export async function handleReceiptMessage(env, msg) {
+  const chatId = String(msg?.chat?.id || "");
+  if (!chatId) return false;
+  const waiting = await env.STATE.get(`awaiting:${chatId}`, "json");
+  if (!waiting) return false;
+  const c = cfg(env);
+  const plan = planOf(c, waiting.plan);
+  const photo = msg.photo && msg.photo.length ? msg.photo[msg.photo.length - 1] : null;
+  const doc = msg.document || null;
+
+  if (!photo && !doc) {
+    if (msg.text && !msg.text.startsWith("/")) {
+      await send(env, chatId, "لسه مستني صورة الإيصال 📸 ابعتها هنا كسكرين شوت أو صورة، وأنا أبعتها لصاحب البوت على طول.");
+      return true;
+    }
+    return false;
+  }
+
+  const owner = await ownerOf(env);
+  if (!owner) return false;
+  const who = msg.from || {};
+  const label = who.username ? `@${who.username}` : (who.first_name || "مستخدم");
+  const caption = `🧾 إيصال تحويل جديد\n\n${label} (id ${chatId})\nالباقة: ${plan.label} — ${plan.egp} جنيه (${plan.days} يوم)\n\nاتأكد من المحفظة الأول، وبعدين وافق:`;
+  const kb = {
+    inline_keyboard: [[
+      { text: `✅ موافقة (${plan.egp} ج)`, callback_data: `ok:${chatId}:${plan.id}` },
+      { text: "❌ رفض", callback_data: `no:${chatId}:${plan.id}` },
+    ]],
+  };
+  const fileId = photo ? photo.file_id : doc.file_id;
+  const res = photo
+    ? await tg(env, "sendPhoto", { chat_id: owner, photo: fileId, caption, reply_markup: kb })
+    : await tg(env, "sendDocument", { chat_id: owner, document: fileId, caption, reply_markup: kb });
+
+  await env.STATE.put(`pending:${chatId}`, JSON.stringify({
+    at: Date.now(), who: label, plan: plan.id, egp: plan.egp, receipt: fileId,
+  }), { expirationTtl: 86400 * 7 });
+  await env.STATE.delete(`awaiting:${chatId}`);
+  if (!res || res.ok === false) {
+    await send(env, chatId, "وصلني الإيصال، بس حصلت مشكلة وأنا ببعته لصاحب البوت. جرّب تبعته تاني بعد شوية.");
+    return true;
+  }
+  await send(env, chatId, "وصلني الإيصال ✅ بعته لصاحب البوت يراجعه، وأول ما يتأكد من التحويل هقولك على طول.");
+  return true;
+}
+
 async function askOwnerToApprove(env, chatId, who, plan) {
   const owner = await ownerOf(env);
   if (!owner) return;
@@ -384,8 +437,8 @@ export async function handleUpdate(env, update) {
     if (data === "pay:vf") { await startVodafone(env, fromId, planOf(c, null)); return true; }
     if (data === "pay:sent" || data.startsWith("sent:")) {
       const plan = planOf(c, data.split(":")[1]);
-      await askOwnerToApprove(env, fromId, cb.from, plan);
-      await send(env, fromId, `تمام، بلّغت صاحب البوت بباقة ${plan.label} (${plan.egp} جنيه). أول ما يتأكد من التحويل هيقولك ✅`);
+      await setAwaiting(env, fromId, plan);
+      await send(env, fromId, `تمام، باقة ${plan.label} (${plan.egp} جنيه) 👌\n\nابعتلي صورة إيصال التحويل (سكرين شوت) وأنا أبعته لصاحب البوت يراجعه.`);
       return true;
     }
     if (data === "pay:stars") { await starsInvoice(env, fromId); return true; }
@@ -464,5 +517,5 @@ export async function checkAccess(env, msg) {
   return { allowed: true, plan: lim.plan, maxOut: lim.maxOut };
 }
 
-export const billing = { cfg, flags, handleUpdate, checkAccess, consume, status, grant, revoke, sub, isPlus, limits };
+export const billing = { cfg, flags, handleUpdate, checkAccess, consume, status, grant, revoke, sub, isPlus, limits, handleReceiptMessage, setAwaiting };
 export default billing;
