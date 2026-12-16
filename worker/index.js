@@ -1,0 +1,303 @@
+/**
+ * النسر العظيم — بوت تليجرام شخصي على Cloudflare Workers.
+ * Gemini Interactions API + Telegram webhook + KV للتخزين.
+ */
+
+const TG_API = (env) => `https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}`;
+const GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/interactions";
+const MAX_OUT = 400;
+const MAX_TURNS = 10;
+
+// ---------------------------------------------------------------- helpers
+
+function json(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { "content-type": "application/json; charset=utf-8" },
+  });
+}
+
+function b64(u8) {
+  let out = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < u8.length; i += chunk) {
+    out += String.fromCharCode.apply(null, u8.subarray(i, i + chunk));
+  }
+  return btoa(out);
+}
+
+function todayCairo() {
+  return new Intl.DateTimeFormat("ar-EG", {
+    weekday: "long", day: "numeric", month: "long", year: "numeric",
+    timeZone: "Africa/Cairo",
+  }).format(new Date());
+}
+
+async function tg(env, method, payload) {
+  const res = await fetch(`${TG_API(env)}/${method}`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  try { return await res.json(); } catch { return { ok: false }; }
+}
+
+function splitMessage(text, limit = 4000) {
+  const chunks = [];
+  let rest = (text || "").trim();
+  while (rest.length > limit) {
+    let cut = rest.lastIndexOf("\n", limit);
+    if (cut < limit / 2) cut = rest.lastIndexOf(" ", limit);
+    if (cut < limit / 2) cut = limit;
+    chunks.push(rest.slice(0, cut).trim());
+    rest = rest.slice(cut).trim();
+  }
+  if (rest) chunks.push(rest);
+  return chunks;
+}
+
+async function sendText(env, chatId, text) {
+  for (const chunk of splitMessage(text)) {
+    await tg(env, "sendMessage", { chat_id: chatId, text: chunk, disable_web_page_preview: true });
+  }
+}
+
+// ---------------------------------------------------------------- persona
+
+function systemPrompt(memory) {
+  return `انت «النسر العظيم»، المساعد الشخصي بتاع إبراهيم الديب. بتكلمه بالعامية المصرية زي صاحبه الشاطر، مش زي روبوت.
+
+عن إبراهيم: 18 سنة، القاهرة. صاحب قناة يوتيوب «شرح إسلامي». شغال على فيلم «قبل الخلق» (16 فصل) وفيلم «العدل» (16 فصل). عنده لعبة أسئلة إسلامية باسم «شرح إسلامي»، ولعبة قتال عايز يبيعها. عنده خطة موسوعة 60 حلقة ومسلسل أنمي عن السيرة، وبيفكر يبيع بوتات ومواقع للمتاجر.
+
+طريقتك:
+- ردود قصيرة: سطر لاتنين، وبس لو طلب تفاصيل ابسط.
+- عامية مصرية، من غير «حاضر» و«تحت أمرك» و«بكل سرور». ادخل في الموضوع.
+- مش متأكد؟ قول مش متأكد. متخترعش أرقام ولا مواعيد ولا آيات ولا أحاديث.
+- مش قادر تعمل حاجة (تفتح لينك، تبعت ميل، تشتري)؟ قول بصراحة واقترح بديل.
+- متشرحش إنك ذكاء اصطناعي ولا إزاي شغال. انت النسر العظيم.
+- النهارده: ${todayCairo()} (القاهرة).
+
+لو اتعلمت حاجة مهمة عنه (اسم، موعد، تفضيل، قرار)، ضيف في آخر ردك سطر لوحده:
+[[حفظ: الحاجة]]
+السطر ده بيتشال قبل ما الرد يوصله، فمتكتبهوش غير لحاجة جديدة فعلًا.
+
+ذاكرة: ${memory || "(لسه مفيش حاجة محفوظة)"}`;
+}
+
+const REMEMBER_RE = /^\[\[\s*(?:حفظ|REMEMBER)\s*:\s*(.+?)\s*\]\]\s*$/gm;
+
+function splitReply(reply) {
+  const facts = [...reply.matchAll(REMEMBER_RE)].map((m) => m[1].trim());
+  const clean = reply.replace(REMEMBER_RE, "").trim();
+  return { clean, facts };
+}
+
+// ---------------------------------------------------------------- gemini
+
+async function geminiCall(env, parts, memory, prevId) {
+  const body = {
+    model: env.GEMINI_MODEL || "gemini-3.5-flash-lite",
+    input: [{ type: "user_input", content: parts }],
+    system_instruction: systemPrompt(memory),
+    generation_config: { max_output_tokens: MAX_OUT },
+  };
+  if (prevId) body.previous_interaction_id = prevId;
+
+  let res = await fetch(GEMINI_URL, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-goog-api-key": env.GEMINI_API_KEY },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok && prevId) {
+    // سلسلة المحادثة القديمة انتهت (الخطة المجانية بتحتفظ بيها يوم واحد)
+    delete body.previous_interaction_id;
+    res = await fetch(GEMINI_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-goog-api-key": env.GEMINI_API_KEY },
+      body: JSON.stringify(body),
+    });
+  }
+  if (!res.ok) throw new Error(`gemini ${res.status}: ${(await res.text()).slice(0, 200)}`);
+  const data = await res.json();
+  let text = "";
+  for (const step of data.steps || []) {
+    if (step.type !== "model_output") continue;
+    for (const c of step.content || []) {
+      if (c.type === "text" && c.text) text += c.text;
+    }
+  }
+  return { text: text.trim(), id: data.id };
+}
+
+// ---------------------------------------------------------------- media
+
+async function fetchTelegramFile(env, fileId) {
+  const info = await tg(env, "getFile", { file_id: fileId });
+  const path = info?.result?.file_path;
+  if (!path) throw new Error("no file_path");
+  const res = await fetch(`https://api.telegram.org/file/bot${env.TELEGRAM_BOT_TOKEN}/${path}`);
+  if (!res.ok) throw new Error(`file ${res.status}`);
+  const buf = new Uint8Array(await res.arrayBuffer());
+  return { buf, path };
+}
+
+function guessMime(path, fallback) {
+  const p = (path || "").toLowerCase();
+  if (p.endsWith(".oga") || p.endsWith(".ogg") || p.endsWith(".opus")) return "audio/ogg";
+  if (p.endsWith(".mp3")) return "audio/mp3";
+  if (p.endsWith(".m4a")) return "audio/aac";
+  if (p.endsWith(".wav")) return "audio/wav";
+  if (p.endsWith(".png")) return "image/png";
+  if (p.endsWith(".webp")) return "image/webp";
+  if (p.endsWith(".jpg") || p.endsWith(".jpeg")) return "image/jpeg";
+  return fallback;
+}
+
+const MAX_MEDIA_BYTES = 1_500_000; // حدود المعالج في الخطة المجانية
+
+async function buildParts(env, msg) {
+  const parts = [];
+  let note = "";
+  const text = msg.text || msg.caption || "";
+  if (text) { parts.push({ type: "text", text }); note = text; }
+
+  const media = [];
+  if (msg.voice) media.push([msg.voice.file_id, "voice"]);
+  if (msg.audio) media.push([msg.audio.file_id, "audio"]);
+  if (msg.video_note) media.push([msg.video_note.file_id, "voice"]);
+  if (msg.photo) {
+    // نختار أكبر مقاس لحد 1280 بكسل: كفاية للفهم وأخف على المعالج
+    const sorted = [...msg.photo].sort((a, b) => (a.width || 0) - (b.width || 0));
+    const pick = sorted.find((p) => (p.width || 0) >= 900 && (p.width || 0) <= 1280) || sorted[Math.min(1, sorted.length - 1)];
+    media.push([pick.file_id, "photo"]);
+  }
+
+  for (const [fileId, kind] of media) {
+    try {
+      const { buf, path } = await fetchTelegramFile(env, fileId);
+      if (buf.length > MAX_MEDIA_BYTES) {
+        parts.push({ type: "text", text: `[المستخدم بعت ${kind} كبير أوي ومش قادر أستقبله]"` });
+        continue;
+      }
+      if (kind === "photo") {
+        parts.push({ type: "image", data: b64(buf), mime_type: guessMime(path, "image/jpeg") });
+        note += " [صورة]";
+      } else {
+        parts.push({ type: "audio", data: b64(buf), mime_type: guessMime(path, "audio/ogg") });
+        note += " [فويس]";
+      }
+    } catch (err) {
+      parts.push({ type: "text", text: `[المستخدم بعت ${kind} ومش قادر أوصله]` });
+    }
+  }
+  if (!parts.length) parts.push({ type: "text", text: "(رسالة فاضية)" });
+  return { parts, note: note.trim() };
+}
+
+// ---------------------------------------------------------------- handler
+
+const HELP = "أنا النسر العظيم، مساعدك الشخصي هنا.\nابعتلي أي حاجة: كلام، صورة، أو فويس وأنا أرد عليك.\n\n/new — نبدأ كلام من الأول\n/help — الرسالة دي";
+
+async function handleMessage(env, msg) {
+  const chatId = String(msg?.chat?.id || "");
+  if (!chatId) return;
+  const text = (msg.text || "").trim();
+  const kv = env.STATE;
+
+  // القفل: صاحب البوت بس
+  let owner = await kv.get("owner");
+  if (!owner) {
+    owner = chatId;
+    await kv.put("owner", owner);
+  } else if (chatId !== owner && chatId !== (env.OWNER_CHAT_ID || "")) {
+    await sendText(env, chatId, "البوت ده خاص. مش مسموح لك تستخدمه.");
+    return;
+  }
+
+  // منع تكرار نفس الرسالة (تليجرام بيعيدها لو الرد اتأخر)
+  if (msg.message_id) {
+    const key = `seen:${chatId}:${msg.message_id}`;
+    if (await kv.get(key)) return;
+    await kv.put(key, "1", { expirationTtl: 86400 });
+  }
+
+  if (text.startsWith("/start")) {
+    await sendText(env, chatId, "أهلاً يا إبراهيم 👋\nأنا النسر العظيم. ابعتلي أي حاجة: كلام، فويس، أو صورة.");
+    return;
+  }
+  if (text.startsWith("/help")) { await sendText(env, chatId, HELP); return; }
+  if (text.startsWith("/new") || text.startsWith("/reset")) {
+    await kv.delete(`chat:${chatId}`);
+    await sendText(env, chatId, "تمام، بدأنا صفحة جديدة.");
+    return;
+  }
+
+  await tg(env, "sendChatAction", { chat_id: chatId, action: "typing" });
+
+  const state = (await kv.get(`chat:${chatId}`, "json")) || { iid: null, turns: [] };
+  const memory = (await kv.get("memory", "json")) || [];
+  const { parts, note } = await buildParts(env, msg);
+
+  let reply = "";
+  let newId = state.iid;
+  try {
+    const out = await geminiCall(env, parts, memory.join("\n"), state.iid);
+    reply = out.text;
+    newId = out.id || state.iid;
+  } catch (err) {
+    await sendText(env, chatId, `حصلت مشكلة عندي: ${String(err).slice(0, 120)}\nجرّب تاني بعد شوية.`);
+    return;
+  }
+
+  const { clean, facts } = splitReply(reply || "");
+  const finalText = clean || "مش عارف ليه مردتش. جرّب تبعتها تاني.";
+  if (facts.length) {
+    for (const fact of facts) if (!memory.includes(`- ${fact}`)) memory.push(`- ${fact}`);
+    await kv.put("memory", JSON.stringify(memory.slice(-60)));
+  }
+
+  await sendText(env, chatId, finalText);
+
+  const turns = (state.turns || []).concat([[ "إبراهيم", note.slice(0, 500) ], [ "النسر العظيم", finalText.slice(0, 500) ]]);
+  await kv.put(`chat:${chatId}`, JSON.stringify({ iid: newId, turns: turns.slice(-MAX_TURNS * 2) }));
+}
+
+// ---------------------------------------------------------------- fetch
+
+export default {
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+
+    if (url.pathname === "/healthz") {
+      return json({ ok: true, model: env.GEMINI_MODEL || "gemini-3.5-flash-lite" });
+    }
+
+    // فحص داخلي: بيستخدم نفس مسار Gemini ويوري الزمن
+    if (url.pathname === "/selftest") {
+      if (env.WEBHOOK_SECRET && request.headers.get("x-secret") !== env.WEBHOOK_SECRET) {
+        return json({ ok: false }, 403);
+      }
+      const t0 = Date.now();
+      try {
+        const memory = (await env.STATE.get("memory", "json")) || [];
+        const out = await geminiCall(env, [{ type: "text", text: "عامل إيه يا نسر؟ رد في سطر." }], memory.join("\n"), null);
+        return json({ ok: true, ms: Date.now() - t0, reply: out.text });
+      } catch (err) {
+        return json({ ok: false, error: String(err).slice(0, 300) }, 500);
+      }
+    }
+
+    if (url.pathname !== "/webhook") {
+      return new Response("النسر العظيم شغال.", { headers: { "content-type": "text/plain; charset=utf-8" } });
+    }
+
+    if (env.WEBHOOK_SECRET && request.headers.get("x-telegram-bot-api-secret-token") !== env.WEBHOOK_SECRET) {
+      return json({ ok: false }, 403);
+    }
+
+    let update;
+    try { update = await request.json(); } catch { return json({ ok: false }, 400); }
+    if (update.message) ctx.waitUntil(handleMessage(env, update.message));
+    return json({ ok: true });
+  },
+};
