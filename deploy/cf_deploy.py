@@ -62,6 +62,12 @@ def main() -> int:
                  "text": os.environ.get("OWNER_CHAT_ID", "")},
                 {"type": "plain_text", "name": "GEMINI_MODEL",
                  "text": os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")},
+                {"type": "plain_text", "name": "VOICE_REPLY",
+                 "text": os.environ.get("VOICE_REPLY", "voice")},
+                {"type": "plain_text", "name": "VOICE_ID",
+                 "text": os.environ.get("VOICE_ID", "ar-eg-assistant-3")},
+                {"type": "plain_text", "name": "TTS_MODEL",
+                 "text": os.environ.get("TTS_MODEL", "gemini-3.8-flash-lite-tts")},
             ],
         }
         files = {
