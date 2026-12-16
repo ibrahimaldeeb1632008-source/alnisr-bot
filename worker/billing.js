@@ -46,7 +46,7 @@ export function cfg(env) {
     on: String(env.PAYWALL_ENABLED || "off").toLowerCase() === "on",
     freeDaily: num(env.FREE_DAILY_MESSAGES, 10),
     freeMaxOut: num(env.FREE_MAX_OUT, 120),
-    plusDaily: num(env.PLUS_DAILY_MESSAGES, 60),
+    plusDaily: num(env.PLUS_DAILY_MESSAGES, 5000), // سقف أمان ضد السبام بس، مش حد فعلي
     plusVoiceDaily: num(env.PLUS_DAILY_VOICE, 3),
     plusMaxOut: num(env.PLUS_MAX_OUT, 300),
     // سقف الفويس لكل الناس في اليوم: الخطة المجانية عند جوجل بتسمح بـ10 طلبات TTS في اليوم
@@ -101,6 +101,12 @@ function cairoDay(d = new Date()) {
   }).format(d);
 }
 
+const arNum = (n) => Number(n).toLocaleString("ar-EG", { useGrouping: false });
+
+export function daysLeft(until) {
+  return Math.max(0, Math.ceil((Number(until || 0) - Date.now()) / 86400000));
+}
+
 function arDate(ts) {
   return new Intl.DateTimeFormat("ar-EG", {
     timeZone: "Africa/Cairo",
@@ -141,6 +147,19 @@ export async function grant(env, chatId, days, source = "manual", meta = {}) {
   return until;
 }
 
+export function activationText(until, planLabel = "") {
+  const d = daysLeft(until);
+  return `تم التفعيل ✅ النسر+ شغال لحد ${arDate(until)} — فاضل ${arNum(d)} يوم${planLabel ? ` (باقة ${planLabel})` : ""}.\nمفيش حدود على عدد الرسايل، ولو حبيت تجدد في أي وقت اكتب /subscribe.`;
+}
+
+export function expiryText() {
+  return "اشتراكك في النسر+ خلص النهاردة، ورجعت للبلان المجاني (١٠ رسايل في اليوم).\nتجدد في أي وقت: اكتب /subscribe وهتلاقي الباقات ورقم ڤودافون كاش.";
+}
+
+export function reminderText(until) {
+  return `فاضل ${arNum(daysLeft(until))} أيام على آخر اشتراكك في النسر+ (لحد ${arDate(until)}).\nلو عايز تكمل من غير ما تقطع: اكتب /subscribe وجدد.`;
+}
+
 export async function revoke(env, chatId) {
   await env.STATE.delete(`sub:${chatId}`);
 }
@@ -175,6 +194,14 @@ export async function consume(env, chatId, kind = "text") {
   const key = `use:${cairoDay()}:${chatId}:${kind}`;
   const now = await used(env, chatId, kind);
   if (cap <= 0 || now >= cap) {
+    if (lim.plan === "plus") {
+      const owner = await ownerOf(env);
+      await send(env, chatId, `وصلت لحد الأمان النهاردة (${cap} رسالة) — ده حماية من الاستخدام الغريب بس. بكرة يرجع عادي، ولو محتاج حاجة ضروري كلّم صاحب البوت.`);
+      if (owner && owner !== chatId) {
+        await send(env, owner, `⚠️ ${chatId} وصل سقف الأمان النهاردة (${cap} رسالة).`);
+      }
+      return { ok: false, used: now, limit: cap, plan: lim.plan, kind, reason: "safety" };
+    }
     return { ok: false, used: now, limit: cap, plan: lim.plan, kind, reason: "user" };
   }
   // سقف الفويس العام: مفيش معنى نبيع فويس أكتر من اللي جوجل بتسمح بيه في اليوم
@@ -283,7 +310,7 @@ async function cmdStatus(env, chatId) {
     return;
   }
   if (st.plan === "plus") {
-    await send(env, chatId, `النسر+ شغال لحد ${arDate(st.until)} ✅\nفاضل النهاردة: ${st.textLeft} رسالة، و${st.voiceLeft} فويس.`);
+    await send(env, chatId, `النسر+ شغال لحد ${arDate(st.until)} — مفيش حدود ✅\n(فاضل ${arNum(daysLeft(st.until))} يوم على آخر الاشتراك)\nالفويس النهاردة: ${st.voiceLeft}.`);
     return;
   }
   await send(env, chatId, `النسخة المجانية: فاضل النهاردة ${st.textLeft} من ${st.textLimit} رسالة.\nفويس: مش متاح في المجاني.\nللاشتراك: /subscribe`);
@@ -458,7 +485,7 @@ export async function handleUpdate(env, update) {
       if (data.startsWith("ok:")) {
         const until = await grant(env, target, plan.days, "vodafone", { plan_id: plan.id, egp: plan.egp });
         await env.STATE.delete(`pending:${target}`);
-        await send(env, target, `تم التفعيل ✅ النسر+ شغال لحد ${arDate(until)} (باقة ${plan.label}).`);
+        await send(env, target, activationText(until, plan.label));
         await send(env, owner, `اتفعّل: ${target} — باقة ${plan.label} (${plan.egp} ج) لحد ${arDate(until)}.`);
       } else {
         await env.STATE.delete(`pending:${target}`);
@@ -502,7 +529,7 @@ export async function checkAccess(env, msg) {
         const days = Number(parts[2]) || c.days;
         const until = await grant(env, target, days, "manual");
         await send(env, chatId, `اتفعّل ${target} لحد ${arDate(until)}.`);
-        await send(env, target, `تم التفعيل ✅ النسر+ شغال لحد ${arDate(until)}.`);
+        await send(env, target, activationText(until));
       } else {
         await revoke(env, target);
         await send(env, chatId, `اتقفل اشتراك ${target}.`);
@@ -524,5 +551,47 @@ export async function checkAccess(env, msg) {
   return { allowed: true, plan: lim.plan, maxOut: lim.maxOut };
 }
 
-export const billing = { cfg, flags, handleUpdate, checkAccess, consume, status, grant, revoke, sub, isPlus, limits, handleReceiptMessage, setAwaiting };
+export async function listSubs(env) {
+  const out = [];
+  let cursor;
+  do {
+    const page = await env.STATE.list({ prefix: "sub:", cursor });
+    for (const k of page.keys) {
+      const rec = (await env.STATE.get(k.name, "json")) || null;
+      if (rec && rec.until) out.push({ chatId: k.name.slice(4), until: rec.until });
+    }
+    cursor = page.list_complete ? null : page.cursor;
+  } while (cursor);
+  return out;
+}
+
+/** يتشغل من cron: تذكير قبل ٣ أيام، ورسالة لما ينتهي. */
+export async function dailyCheck(env) {
+  const subs = await listSubs(env);
+  const sent = [];
+  for (const { chatId, until } of subs) {
+    const left = daysLeft(until);
+    if (until < Date.now()) {
+      const flag = `expired:${chatId}:${until}`;
+      if (!(await env.STATE.get(flag))) {
+        await send(env, chatId, expiryText());
+        await env.STATE.put(flag, "1", { expirationTtl: 86400 * 30 });
+        sent.push(`${chatId}:expired`);
+      }
+      continue;
+    }
+    if (left <= 3) {
+      const flag = `remind:${chatId}:${until}`;
+      if (!(await env.STATE.get(flag))) {
+        await send(env, chatId, reminderText(until));
+        await env.STATE.put(flag, "1", { expirationTtl: 86400 * 30 });
+        sent.push(`${chatId}:remind`);
+      }
+    }
+  }
+  return sent;
+}
+
+export const billing = { cfg, flags, handleUpdate, checkAccess, consume, status, grant, revoke, sub, isPlus, limits,
+  handleReceiptMessage, setAwaiting, dailyCheck, listSubs, activationText, expiryText, reminderText, daysLeft };
 export default billing;
