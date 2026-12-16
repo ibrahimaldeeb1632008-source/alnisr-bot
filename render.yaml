@@ -1,6 +1,6 @@
 services:
   - type: web
-    name: shahin-bot
+    name: alnisr-bot
     runtime: python
     plan: free
     region: frankfurt
