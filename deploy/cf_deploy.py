@@ -98,6 +98,7 @@ def main() -> int:
                 {"type": "secret_text", "name": "HAKIM_API_KEY", "text": os.environ.get("HAKIM_API_KEY", "")},
                 binding("HAKIM_MODEL", "hakim-fast-v1"),
                 binding("HAKIM_VOICE_EGYPT", "cmok1nvqn000j10ar8ljluapq"),
+                binding("HAKIM_VOICE_CLONE", "cmxpxpm7z05n3d54u6pus8bj0"),
                 binding("HAKIM_VOICE_FASEEH", "cmok1nvqa000f10ar8rpvncj4"),
                 binding("GEMINI_MODEL_AUDIO", "gemini-3.5-flash-lite"),
                 binding("VOICE_REPLY", "voice"),
