@@ -150,15 +150,15 @@ export async function grant(env, chatId, days, source = "manual", meta = {}) {
 
 export function activationText(until, planLabel = "") {
   const d = daysLeft(until);
-  return `تم التفعيل ✅ النسر+ شغال لحد ${arDate(until)} — فاضل ${arNum(d)} يوم${planLabel ? ` (باقة ${planLabel})` : ""}.\nمفيش حدود على عدد الرسايل، ولو حبيت تجدد في أي وقت اكتب /subscribe.`;
+  return `تم التفعيل ✅ النسر+ شغال لحد ${arDate(until)} — فاضل ${arNum(d)} يوم${planLabel ? ` (باقة ${planLabel})` : ""}.\nمفيش حدود على عدد الرسايل، ولو حبيت تجدد قولي «عايز أشترك».`;
 }
 
 export function expiryText() {
-  return "اشتراكك في النسر+ خلص النهاردة، ورجعت للبلان المجاني (١٠ رسايل في اليوم).\nتجدد في أي وقت: اكتب /subscribe وهتلاقي الباقات ورقم ڤودافون كاش.";
+  return "اشتراكك في النسر+ خلص النهاردة، ورجعت للبلان المجاني (١٠ رسايل في اليوم).\nتجدد في أي وقت: قولي «عايز أشترك» وهتلاقي الباقات ورقم ڤودافون كاش.";
 }
 
 export function reminderText(until) {
-  return `فاضل ${arNum(daysLeft(until))} أيام على آخر اشتراكك في النسر+ (لحد ${arDate(until)}).\nلو عايز تكمل من غير ما تقطع: اكتب /subscribe وجدد.`;
+  return `فاضل ${arNum(daysLeft(until))} أيام على آخر اشتراكك في النسر+ (لحد ${arDate(until)}).\nلو عايز تكمل من غير ما تقطع: قولي «عايز أشترك» وجدد.`;
 }
 
 export async function revoke(env, chatId) {
@@ -260,7 +260,7 @@ ${plansLines}
 وبعد التحويل اضغط زر «حوّلت ✅» بتاع نفس الباقة تحت.${starsLine}`;
 };
 
-const UPGRADE_HINT = "خلصت رسايل النهاردة في النسخة المجانية. بكرة ترجع، أو اشترك في النسر+ وكمل على طول: /subscribe";
+const UPGRADE_HINT = "خلصت رسايل النهاردة في النسخة المجانية. بكرة ترجع، أو اشترك في النسر+ وكمل على طول — قولي «عايز أشترك».";
 
 // تليجرام بيطلب وجود /terms و/support قبل ما تشتغل البيع فعليًا
 const TERMS = (c) => `الشروط — اشتراك النسر+
@@ -282,7 +282,7 @@ async function cmdSubscribe(env, chatId) {
   const c = cfg(env);
   const s = await sub(env, chatId);
   if (s.plan === "plus") {
-    await send(env, chatId, `انت مشترك في النسر+ لحد ${arDate(s.until)} ✅\n/subscribe بيوريك الحالة، و/mystatus برضه.`);
+    await send(env, chatId, `انت مشترك في النسر+ لحد ${arDate(s.until)} ✅\nلو عايز تعرف باقي كام يوم قولي «اشتراكي فاضل كام».`);
     return;
   }
   const rows = [];
@@ -314,7 +314,7 @@ async function cmdStatus(env, chatId) {
     await send(env, chatId, `النسر+ شغال لحد ${arDate(st.until)} — مفيش حدود ✅\n(فاضل ${arNum(daysLeft(st.until))} يوم على آخر الاشتراك)\nالفويس النهاردة: ${st.voiceLeft}.`);
     return;
   }
-  await send(env, chatId, `النسخة المجانية: فاضل النهاردة ${st.textLeft} من ${st.textLimit} رسالة.\nفويس: مش متاح في المجاني.\nللاشتراك: /subscribe`);
+  await send(env, chatId, `النسخة المجانية: فاضل النهاردة ${st.textLeft} من ${st.textLimit} رسالة.\nفويس: مش متاح في المجاني.\nللاشتراك: قولي «عايز أشترك» وأنا أوريك الباقات.`);
 }
 
 async function startVodafone(env, chatId, plan) {
