@@ -195,7 +195,7 @@ function splitReply(reply) {
 
 // ---------------------------------------------------------------- gemini
 
-async function geminiCall(env, parts, memory, prevId, maxOut = MAX_OUT, isOwner = true, modelOverride = null) {
+async function geminiCall(env, parts, memory, prevId, maxOut = MAX_OUT, isOwner = true, modelOverride = null, timeoutMs = null) {
   const body = {
     model: modelOverride || env.GEMINI_MODEL || "gemini-3.1-flash-lite",
     input: [{ type: "user_input", content: parts }],
@@ -205,7 +205,7 @@ async function geminiCall(env, parts, memory, prevId, maxOut = MAX_OUT, isOwner 
   if (prevId) body.previous_interaction_id = prevId;
 
   const ctl = new AbortController();
-  const timer = setTimeout(() => ctl.abort(), Number(env.MODEL_TIMEOUT_MS || 25000));
+  const timer = setTimeout(() => ctl.abort(), Number(timeoutMs || env.MODEL_TIMEOUT_MS || 12000));
   let res;
   try {
     res = await fetch(GEMINI_URL, {
@@ -236,12 +236,12 @@ async function geminiCall(env, parts, memory, prevId, maxOut = MAX_OUT, isOwner 
   return { text: text.trim(), id: data.id };
 }
 
-async function groqChat(env, parts, memory, maxOut = MAX_OUT, isOwner = true, model = "llama-3.3-70b-versatile") {
+async function groqChat(env, parts, memory, maxOut = MAX_OUT, isOwner = true, model = "llama-3.3-70b-versatile", timeoutMs = null) {
   if (!env.GROQ_API_KEY) throw new Error("groq: no key");
   const txt = parts.filter((p) => p.type === "text").map((p) => p.text).join("\n");
   const hasMedia = parts.some((p) => p.type !== "text");
   const ctl = new AbortController();
-  const timer = setTimeout(() => ctl.abort(), Number(env.MODEL_TIMEOUT_MS || 25000));
+  const timer = setTimeout(() => ctl.abort(), Number(timeoutMs || env.MODEL_TIMEOUT_MS || 12000));
   let res;
   try {
     res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
@@ -272,11 +272,11 @@ const MODEL_LABELS = { auto: "تلقائي (حسب السؤال)", fast: "سري
 
 function MODEL_OPTIONS(env) {
   return [
-    { key: "fast", model: env.GEMINI_MODEL || "gemini-3.1-flash-lite", label: "gemini flash lite", desc: "أسرع" },
-    { key: "strong", model: env.GEMINI_MODEL_STRONG || "gemini-3.6-flash", label: "gemini 3.6 flash", desc: "أقوى" },
-    { key: "balanced", model: env.GEMINI_MODEL_FALLBACK || "gemini-3.8-flash", label: "gemini 3.8 flash", desc: "متوازن" },
-    { key: "groq1", model: `groq:${env.GROQ_MODEL || "qwen/qwen3.8-27b"}`, label: "qwen على Groq", desc: "بديل" },
-    { key: "groq2", model: `groq:${env.GROQ_MODEL_2 || "openai/gpt-oss-120b"}`, label: "gpt-oss على Groq", desc: "بديل" },
+    { key: "fast", model: env.GEMINI_MODEL || "gemini-3.1-flash-lite", label: "النسر العظيم — سريع" },
+    { key: "strong", model: env.GEMINI_MODEL_STRONG || "gemini-3.6-flash", label: "النسر العظيم — قوي" },
+    { key: "balanced", model: env.GEMINI_MODEL_FALLBACK || "gemini-3.8-flash", label: "النسر العظيم — متوازن" },
+    { key: "groq1", model: `groq:${env.GROQ_MODEL || "qwen/qwen3.8-27b"}`, label: "النسر العظيم — بديل ١" },
+    { key: "groq2", model: `groq:${env.GROQ_MODEL_2 || "openai/gpt-oss-120b"}`, label: "النسر العظيم — بديل ٢" },
   ];
 }
 
@@ -305,11 +305,14 @@ async function answerWithChain(env, parts, memory, prevId, maxOut, isOwner, text
     ? [audioModel, ...base.filter((m) => !m.startsWith("groq:"))]
     : base.filter((m) => !hasMedia || !m.startsWith("groq:"));
   const errors = [];
-  for (const m of order) {
+  for (let i = 0; i < order.length; i++) {
+    const m = order[i];
+    // أول موديل بياخد المهلة الكاملة، والاحتياطي مهلة أقصر عشان المستخدم ما يستناش كتير
+    const tmo = i === 0 ? Number(env.MODEL_TIMEOUT_MS || 12000) : Number(env.MODEL_TIMEOUT_MS_2 || 6000);
     try {
       const out = m.startsWith("groq:")
-        ? await groqChat(env, parts, memory, maxOut, isOwner, m.slice(5))
-        : await geminiCall(env, parts, memory, prevId, maxOut, isOwner, m);
+        ? await groqChat(env, parts, memory, maxOut, isOwner, m.slice(5), tmo)
+        : await geminiCall(env, parts, memory, prevId, maxOut, isOwner, m, tmo);
       if (out && out.text) {
         if (CAPTURE) CAPTURE.push(`[موديل: ${m}${pref !== "auto" ? ` (اختيار المستخدم: ${pref})` : hard ? " (صعب)" : " (بسيط)"}${errors.length ? ` بعد ${errors.length} فشل: ${errors.join(" ; ")}` : ""}]`);
         return { ...out, model: m, hard, tried: errors.length };
@@ -612,9 +615,9 @@ async function handleMessage(env, msg) {
     const rows = [];
     for (const opt of MODEL_OPTIONS(env)) {
       const mark = cur === opt.key ? "✅ " : "";
-      rows.push([{ text: `${mark}${opt.label} — ${opt.desc}`, callback_data: `model:${opt.key}` }]);
+      rows.push([{ text: `${mark}${opt.label}`, callback_data: `model:${opt.key}` }]);
     }
-    rows.push([{ text: `${cur === "auto" ? "✅ " : ""}تلقائي — حسب السؤال`, callback_data: "model:auto" }]);
+    rows.push([{ text: `${cur === "auto" ? "✅ " : ""}تلقائي`, callback_data: "model:auto" }]);
     const kb = { inline_keyboard: rows };
     const curLabel = cur === "auto" ? "تلقائي (حسب السؤال)" : (MODEL_OPTIONS(env).find((o) => o.key === cur)?.label || cur);
     const body = `الموديل الحالي: ${curLabel}\nاختار اللي تحبه:`;
@@ -866,6 +869,7 @@ export default {
         },
       };
       CAPTURE = [];
+      globalThis.__CAPTURE = CAPTURE;
       const handled = update.callback_query.data.startsWith("model:")
         ? (await (async () => {
             const cb = update.callback_query;
@@ -878,7 +882,7 @@ export default {
             return true;
           })())
         : false;
-      const out = CAPTURE; CAPTURE = null;
+      const out = CAPTURE; CAPTURE = null; globalThis.__CAPTURE = null;
       const stored = await env.STATE.get(`model:${chat}`);
       return json({ ok: true, handled, stored, sent: out });
     }
