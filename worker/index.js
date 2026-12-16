@@ -283,6 +283,9 @@ async function handleMessage(env, msg) {
   const access = await billing.checkAccess(env, msg);
   if (!access.allowed) return;
 
+  // لو المستخدم في وسط إرسال إيصال تحويل، الرسالة بتاعت الإيصال بتروح لصاحب البوت
+  if (await billing.handleReceiptMessage(env, msg)) return;
+
   // منع تكرار نفس الرسالة (تليجرام بيعيدها لو الرد اتأخر)
   if (msg.message_id) {
     const key = `seen:${chatId}:${msg.message_id}`;
