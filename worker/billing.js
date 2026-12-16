@@ -57,7 +57,17 @@ export function cfg(env) {
     vfNumber: String(env.VODAFONE_CASH_NUMBER || "").trim(),
     support: String(env.SUPPORT_CONTACT || "").trim(),
     days: num(env.SUB_DAYS, 30),
+    plans: [
+      { id: "m1", label: "شهر", days: num(env.PLAN_30_DAYS, 30), egp: num(env.PLAN_30_PRICE, 100) },
+      { id: "q3", label: "٣ شهور", days: num(env.PLAN_90_DAYS, 90), egp: num(env.PLAN_90_PRICE, 270) },
+      { id: "y1", label: "سنة", days: num(env.PLAN_365_DAYS, 365), egp: num(env.PLAN_365_PRICE, 960) },
+    ],
   };
+}
+
+/** باقة بالمعرّف، أو أول باقة لو مش موجود. */
+function planOf(c, id) {
+  return c.plans.find((p) => p.id === id) || c.plans[0];
 }
 
 /** حالة البوابة للتشخيص (/healthz) — من غير أي أسرار. */
@@ -76,6 +86,7 @@ export function flags(env) {
     stars: c.starsEnabled ? "on" : "off",
     vodafone_cash_set: Boolean(c.vfNumber),
     sub_days: c.days,
+    plans: c.plans.map((p) => ({ id: p.id, days: p.days, egp: p.egp })),
   };
 }
 
@@ -197,13 +208,19 @@ const PAY = (c) => {
   const starsLine = c.starsEnabled
     ? `\n2) تليجرام ستارز — ${c.priceStars} ⭐ من جوّه تليجرام.`
     : "";
-  return `💳 *اشتراك النسر+* — ${c.priceEgp} جنيه / ${c.days} يوم
+  const plansLines = c.plans.map((p) => `• ${p.label} — ${p.egp} جنيه (${p.days} يوم)`).join("\n");
+  return `💳 *اشتراك النسر+*
+
+*الباقات:*
+${plansLines}
 
 *المجاني:* ${c.freeDaily} رسالة في اليوم، من غير فويس، ردود قصيرة.
 *النسر+:* ${c.plusDaily} رسالة في اليوم، فويس ${c.plusVoiceDaily} مرات في اليوم، وردود أطول.
 
-طريقة الدفع:
-${c.vfNumber ? `1) فودافون كاش — حوّل ${c.priceEgp} جنيه على الرقم ده:\n\n\`${c.vfNumber}\`\n\nوبعد التحويل اضغط «حوّلت ✅» تحت، وأنا أفعّلك.` : "1) فودافون كاش — لسه مش متظبط."}${starsLine}`;
+*طريقة الدفع:*
+1) فودافون كاش — حوّل مبلغ الباقة على الرقم ده:
+\`${c.vfNumber || "(لسه مش متظبط)"}\`
+وبعد التحويل اضغط زر «حوّلت ✅» بتاع نفس الباقة تحت.${starsLine}`;
 };
 
 const UPGRADE_HINT = "خلصت رسايل النهاردة في النسخة المجانية. بكرة ترجع، أو اشترك في النسر+ وكمل على طول: /subscribe";
@@ -232,7 +249,11 @@ async function cmdSubscribe(env, chatId) {
     return;
   }
   const rows = [];
-  if (c.vfNumber) rows.push([{ text: "حوّلت ✅", callback_data: "pay:sent" }]);
+  if (c.vfNumber) {
+    for (const p of c.plans) {
+      rows.push([{ text: `${p.label} — ${p.egp} ج · حوّلت ✅`, callback_data: `sent:${p.id}` }]);
+    }
+  }
   if (c.starsEnabled) rows.push([{ text: `تليجرام ستارز ${c.priceStars} ⭐`, callback_data: "pay:stars" }]);
   if (!rows.length) {
     await send(env, chatId, "الدفع لسه مش متظبط. كلّمني بعد شوية.");
@@ -259,32 +280,34 @@ async function cmdStatus(env, chatId) {
   await send(env, chatId, `النسخة المجانية: فاضل النهاردة ${st.textLeft} من ${st.textLimit} رسالة.\nفويس: مش متاح في المجاني.\nللاشتراك: /subscribe`);
 }
 
-async function startVodafone(env, chatId) {
+async function startVodafone(env, chatId, plan) {
   const c = cfg(env);
+  const p = plan || planOf(c, null);
   if (!c.vfNumber) {
     await send(env, chatId, "الدفع بفودافون كاش لسه مش متظبط. جرّب تليجرام ستارز.");
     return;
   }
-  await send(env, chatId, `حوّل *${c.priceEgp} جنيه* على فودافون كاش:\n\n\`${c.vfNumber}\`\n\nبعد التحويل ارجع هنا واضغط الزر. الفلوس بتروح لصاحب البوت مباشرة، ومفيش أي عمولة زيادة.`, {
+  await send(env, chatId, `باقة *${p.label}* — حوّل *${p.egp} جنيه* على فودافون كاش:\n\n\`${c.vfNumber}\`\n\nبعد التحويل اضغط الزر. الفلوس بتروح لصاحب البوت مباشرة، ومفيش أي عمولة زيادة.`, {
     parse_mode: "Markdown",
-    reply_markup: { inline_keyboard: [[{ text: "حوّلت ✅", callback_data: "pay:sent" }]] },
+    reply_markup: { inline_keyboard: [[{ text: "حوّلت ✅", callback_data: `sent:${p.id}` }]] },
   });
 }
 
-async function askOwnerToApprove(env, chatId, who) {
+async function askOwnerToApprove(env, chatId, who, plan) {
   const owner = await ownerOf(env);
   if (!owner) return;
   const c = cfg(env);
+  const p = plan || planOf(c, null);
   const label = who?.username ? `@${who.username}` : (who?.first_name || "مستخدم");
-  await send(env, owner, `💰 طلب اشتراك جديد\n\n${label} (id ${chatId})\nبيقول حوّل ${c.priceEgp} جنيه فودافون كاش.\n\nاتأكد من المحفظة الأول، وبعدين وافق:`, {
+  await send(env, owner, `💰 طلب اشتراك جديد\n\n${label} (id ${chatId})\nالباقة: ${p.label} — ${p.egp} جنيه (${p.days} يوم)\nبيقول حوّل على فودافون كاش ${c.vfNumber || ""}.\n\nاتأكد من المحفظة الأول، وبعدين وافق:`, {
     reply_markup: {
       inline_keyboard: [[
-        { text: "✅ موافقة", callback_data: `ok:${chatId}` },
-        { text: "❌ رفض", callback_data: `no:${chatId}` },
+        { text: `✅ موافقة (${p.egp} ج)`, callback_data: `ok:${chatId}:${p.id}` },
+        { text: "❌ رفض", callback_data: `no:${chatId}:${p.id}` },
       ]],
     },
   });
-  await env.STATE.put(`pending:${chatId}`, JSON.stringify({ at: Date.now(), who: label }), { expirationTtl: 86400 * 7 });
+  await env.STATE.put(`pending:${chatId}`, JSON.stringify({ at: Date.now(), who: label, plan: p.id, egp: p.egp }), { expirationTtl: 86400 * 7 });
 }
 
 async function starsInvoice(env, chatId) {
@@ -356,22 +379,25 @@ export async function handleUpdate(env, update) {
     const owner = await ownerOf(env);
     await tg(env, "answerCallbackQuery", { callback_query_id: cb.id });
 
-    if (data === "pay:vf") { await startVodafone(env, fromId); return true; }
-    if (data === "pay:sent") {
-      await askOwnerToApprove(env, fromId, cb.from);
-      await send(env, fromId, "تمام، بلّغت صاحب البوت. أول ما يتأكد من التحويل هيقولك ✅");
+    if (data === "pay:vf") { await startVodafone(env, fromId, planOf(c, null)); return true; }
+    if (data === "pay:sent" || data.startsWith("sent:")) {
+      const plan = planOf(c, data.split(":")[1]);
+      await askOwnerToApprove(env, fromId, cb.from, plan);
+      await send(env, fromId, `تمام، بلّغت صاحب البوت بباقة ${plan.label} (${plan.egp} جنيه). أول ما يتأكد من التحويل هيقولك ✅`);
       return true;
     }
     if (data === "pay:stars") { await starsInvoice(env, fromId); return true; }
 
     if (data.startsWith("ok:") || data.startsWith("no:")) {
       if (fromId !== owner) { await send(env, fromId, "الزرار ده لصاحب البوت بس."); return true; }
-      const target = data.slice(3);
+      const parts = data.split(":");
+      const target = parts[1];
+      const plan = planOf(c, parts[2]);
       if (data.startsWith("ok:")) {
-        const until = await grant(env, target, c.days, "vodafone");
+        const until = await grant(env, target, plan.days, "vodafone", { plan_id: plan.id, egp: plan.egp });
         await env.STATE.delete(`pending:${target}`);
-        await send(env, target, `تم التفعيل ✅ النسر+ شغال لحد ${arDate(until)}.`);
-        await send(env, owner, `اتفعّل: ${target} لحد ${arDate(until)}.`);
+        await send(env, target, `تم التفعيل ✅ النسر+ شغال لحد ${arDate(until)} (باقة ${plan.label}).`);
+        await send(env, owner, `اتفعّل: ${target} — باقة ${plan.label} (${plan.egp} ج) لحد ${arDate(until)}.`);
       } else {
         await env.STATE.delete(`pending:${target}`);
         await send(env, target, "الطلب اتقفل. لو حوّلت فعلاً كلّم صاحب البوت.");
