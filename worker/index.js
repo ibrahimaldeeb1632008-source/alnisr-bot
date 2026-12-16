@@ -205,6 +205,34 @@ async function ttsMicrosoft(env, text) {
   return { b64: toB64(out.buffer), mime: "audio/mpeg", name: "reply.mp3" };
 }
 
+const DEEN_RE = /(قال\s+تعالى|قال\s+الله|القرآن|قرآن|سورة|آية|اية|تفسير|حديث|قال\s+النبي|قال\s+رسول|صلى\s+الله\s+عليه|ﷺ|رواه|البخاري|مسلم|الترمذي|أبو\s+داود|سنة\s+نبوية|ذكر|أذكار|دعاء|استغفار|تسبيح|حدود\s+الله|حرام|حلال|فتوى|مذهب|فقه|عقيدة|توحيد)/;
+
+function ttsNormalize(text) {
+  return String(text)
+    .replace(/\uFDFA/g, " صلى الله عليه وسلم ")
+    .replace(/\uFDFB/g, " جل جلاله ")
+    .replace(/\uFDFD/g, " بسم الله الرحمن الرحيم ")
+    .replace(/\u0610-\u061A/g, "")
+    .replace(/\u0640/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+async function ttsHakim(env, text) {
+  if (!env.HAKIM_API_KEY) throw new Error("hakim: no key");
+  const deen = DEEN_RE.test(text);
+  const voice = deen
+    ? (env.HAKIM_VOICE_FASEEH || "cmok1nvqa000f10ar8rpvncj4")   // خالد الفصيح
+    : (env.HAKIM_VOICE_EGYPT || "cmok1nvqn000j10ar8ljluapq");   // يوسف المصري
+  const res = await fetch("https://api.tryhakim.ai/v1/audio/speech", {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${env.HAKIM_API_KEY}` },
+    body: JSON.stringify({ model: env.HAKIM_MODEL || "hakim-fast-v1", voice, input: ttsNormalize(text).slice(0, 700) }),
+  });
+  if (!res.ok) throw new Error(`hakim ${res.status}: ${(await res.text()).slice(0, 150)}`);
+  return { b64: toB64(await res.arrayBuffer()), mime: "audio/mpeg", name: "reply.mp3", voice: deen ? "khalid" : "yusuf" };
+}
+
 async function ttsEasyVoice(env, text) {
   if (!env.EASYVOICE_API_KEY) throw new Error("easyvoice: no key");
   const base = (env.EASYVOICE_BASE || "https://easyvoice.ae/api/v1").replace(/\/$/, "");
@@ -229,11 +257,13 @@ async function synthesize(env, text, ownerOnly = false) {
   try { return { b64: await ttsMp3(env, text, ownerOnly ? "charon" : null), mime: "audio/mpeg", name: "reply.mp3" }; }
   catch (e) { errs.push(String(e)); }
   if (ownerOnly) {
+    // صاحب البوت: Charon أول، ولو مش متاح نجرب حكيم المصري بدل ما يرد نص
+    try { return await ttsHakim(env, text); } catch (e) { errs.push(String(e)); }
     const err = new Error(errs.join(" | "));
     err.allQuota = errs.every((x) => /429|quota|rate limit|exceeded/i.test(x));
     throw err;
   }
-  for (const fn of [ttsMicrosoft, ttsGroq, ttsEasyVoice]) {
+  for (const fn of [ttsHakim, ttsMicrosoft, ttsGroq, ttsEasyVoice]) {
     try { return await fn(env, text); } catch (e) { errs.push(String(e)); }
   }
   const err = new Error(errs.join(" | "));
@@ -867,6 +897,21 @@ export default {
         return json({ ok: true, ms: Date.now() - t0, reply: out.text });
       } catch (err) {
         return json({ ok: false, error: String(err).slice(0, 300) }, 500);
+      }
+    }
+
+    if (url.pathname === "/ttstest") {
+      if (env.WEBHOOK_SECRET && request.headers.get("x-secret") !== env.WEBHOOK_SECRET) {
+        return json({ ok: false }, 403);
+      }
+      const text = url.searchParams.get("text") || "أهلاً بيك يا إبراهيم.";
+      const t0 = Date.now();
+      try {
+        const a = await synthesize(env, text, url.searchParams.get("owner") === "1");
+        return json({ ok: true, ms: Date.now() - t0, voice: a.voice || "charon", mime: a.mime,
+                      bytes: Math.round((a.b64.length * 3) / 4), b64: a.b64 });
+      } catch (err) {
+        return json({ ok: false, ms: Date.now() - t0, error: String(err).slice(0, 300) }, 500);
       }
     }
 
