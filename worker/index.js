@@ -649,7 +649,8 @@ async function handleMessage(env, msg) {
   let text = mapBareCommand((msg.text || "").trim());
   // طبقة فهم النية: بتشتغل للرسايل القصيرة أو اللي فيها إشارة لأمر
   const rawText = (msg.text || "").trim();
-  if (!text.startsWith("/") && rawText && !msg.voice && !msg.audio && !msg.document && !msg.video && !msg.photo) {
+  const bareVoiceRequest = /^\s*(فويس|صوت|رد صوتي|رد بالصوت|عايز فويس|ابعت فويس|قول بصوتك)\s*[؟!.،]*\s*$/i.test(rawText);
+  if (!text.startsWith("/") && rawText && !bareVoiceRequest && !msg.voice && !msg.audio && !msg.document && !msg.video && !msg.photo) {
     const words = normalizeAr(rawText).split(" ").filter(Boolean);
     if (words.length <= 5 || META_HINT.test(normalizeAr(rawText))) {
       const det = await detectIntent(env, rawText);
@@ -777,13 +778,9 @@ async function handleMessage(env, msg) {
   const voiceMode = (await kv.get(`voice:${chatId}`)) || env.VOICE_REPLY || "voice";
   const bareVoiceAsk = /^\s*(فويس|صوت|voice|رد صوتي|رد بالصوت|عايز فويس|ابعت فويس|قول بصوتك)\s*[؟!.،]*\s*$/i.test(text);
   const voiceAsk = asksForVoice(text);
-  if (voiceAsk && access.plan !== "plus") {
-    await sendText(env, chatId, "الرد الصوتي في باقة النسر+ بس. قولي «عايز أشترك» وأنا أوريك الباقات.");
-    if (bareVoiceAsk) return;
-  }
-  if (bareVoiceAsk && access.plan === "plus") {
-    const okQuota = (await billing.consume(env, chatId, "voice")).ok;
-    if (okQuota) {
+  if (bareVoiceAsk) {
+    const vq = await billing.consume(env, chatId, "voice");
+    if (vq.ok) {
       const line = chatId === owner
         ? "أنا معاك يا إبراهيم، قول اللي عندك وأنا هرد عليك بصوت."
         : "أنا معاك، قول اللي عندك وأنا هرد عليك بصوت.";
@@ -797,7 +794,9 @@ async function handleMessage(env, msg) {
           : "الصوت مش راضي يتولّد دلوقتي، هرد عليك كتابة.");
       }
     } else {
-      await sendText(env, chatId, "حصة الفويس بتاعتك خلصت النهاردة، هرد عليك كتابة. بكرة ترجع.");
+      await sendText(env, chatId, vq.reason === "global"
+        ? "الفويس مش متاح دلوقتي (الحصة اليومية خلصت)، هرد عليك كتابة. بكرة يرجع عادي."
+        : "حصة الفويس بتاعتك خلصت النهاردة، هرد عليك كتابة. بكرة ترجع.");
     }
     return;
   }
@@ -835,8 +834,8 @@ async function handleMessage(env, msg) {
   const wantsVoiceRaw = voiceMode === "always"
     || (voiceMode === "voice" && (msg.voice || msg.audio || msg.video_note));
   // الفويس للمشتركين بس، وبيتحسب من حصة الفويس اليومية
-  const wantsVoice = (wantsVoiceRaw || voiceAsk) && access.plan === "plus"
-    && (await billing.consume(env, chatId, "voice")).ok;
+  // الفويس متاح للكل حسب المتاح في اليوم (والحصة العامة محجوز جزء منها لصاحب البوت)
+  const wantsVoice = (wantsVoiceRaw || voiceAsk) && (await billing.consume(env, chatId, "voice")).ok;
   if (wantsVoice) {
     // النص يطلع على طول، والصوت بيتجهز في نفس الوقت
     let ttsErr = null;
@@ -920,6 +919,7 @@ export default {
       const testChat = q.get("chat") || "test-999";
       const testEnv = { ...env, OWNER_CHAT_ID: testChat };
       if (q.get("failfast")) testEnv.GEMINI_MODEL = "gemini-bogus-model-xyz";
+      if (q.get("free")) { testEnv.OWNER_CHAT_ID = "someone-else"; }
       if (q.get("plus")) {
         await billing.grant(env, testChat, 30, "test");
         testEnv.OWNER_CHAT_ID = "someone-else";
