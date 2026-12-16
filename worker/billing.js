@@ -29,6 +29,7 @@ async function tg(env, method, payload) {
 }
 
 async function send(env, chatId, text, extra = {}) {
+  if (globalThis.__CAPTURE) { globalThis.__CAPTURE.push(String(text)); return { ok: true }; }
   return tg(env, "sendMessage", {
     chat_id: chatId,
     text,
