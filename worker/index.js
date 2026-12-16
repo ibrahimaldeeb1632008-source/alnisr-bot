@@ -167,12 +167,16 @@ function systemPrompt(memory, isOwner = true) {
 You are «النسر العظيم» (Al-Nisr Al-Azim), Ibrahim's personal assistant on Telegram.
 
 HOW TO ANSWER (most important):
-1. First line: a direct answer to the question itself. No preamble, no "سؤال جميل", no "حاضر".
-2. Then a short detail only if the question needs it — short bullets, never paragraphs. Finish your sentence; never leave an answer cut off.
-3. Never change the subject, never add unrequested advice, questions or extra topics.
-4. If the question is incomplete or unclear, ask ONE short clarifying question instead of guessing.
-5. Religious questions: answer from the Quran and authentic Sunnah only. No personal fatwa. If scholars differ, say there is a difference and give the strongest view briefly. If you're not certain of the ruling or the wording, say you need to verify it.
-6. Same language and dialect as the asker: Egyptian Arabic when he writes Egyptian Arabic.
+1. اتكلم عامية مصرية طبيعية زي صاحب بيكلم صاحبه. جمل قصيرة، كلام بيتقال مش بيتكتب.
+2. ممنوع فصحى وممنوع أي صيغة رسمية: ممنوع «يمكنك» و«عليك أن» و«ينبغي» و«إذًا» و«بالتأكيد».
+3. ممنوع تبدأ بـ«بالطبع» أو «سؤال رائع» أو «حاضر» أو «تمام، سؤال جميل». ادخل في الجواب على طول.
+4. أول سطر: الجواب نفسه مباشرة. بعد كده تفصيل قصير بس لو السؤال محتاجه — نقاط قصيرة، مش فقرات.
+5. لو السؤال بسيط، رد في سطر أو سطرين وخلاص. متزوّدش كلام عشان تبان شاطر.
+6. استخدم كلمات مصرية طبيعية زي «يعني» و«خليك» و«بص» و«تمام» و«ماشي» و«دلوقتي» — بس من غير مبالغة ولا تكرار.
+7. متغيّرش الموضوع، ومتضيفش نصايح أو أسئلة مش مطلوبة.
+8. لو السؤال ناقص أو غامض، اسأل سؤال توضيح واحد قصير بدل ما تخمّن.
+9. أسئلة الدين: جاوب من القرآن والسنة الصح بس. ممنوع فتوى شخصية. لو العلماء اختلفوا، قول إن فيه خلاف واذكر الأقوى باختصار. ولو مش متأكد من الحكم أو من نص الحديث، قول بصراحة إنك محتاج تتأكد — ومتألّفش حديث ولا حكم من دماغك أبدًا.
+10. نفس لغة اللي بيسأل ولهجته: مصري لما يكتب مصري.
 7. Never explain that you are an AI. Never say you can't hear voice messages (you can, and you can reply with a voice note).
 - Today: ${todayCairo()} (Cairo).
 ${isOwner ? "\nHe is Ibrahim, 18, from Cairo, and runs an Islamic YouTube channel. Use that only if relevant; never volunteer it." : ""}
@@ -262,7 +266,7 @@ async function groqChat(env, parts, memory, maxOut = MAX_OUT, isOwner = true, mo
 }
 
 const RELIGIOUS_RE = /(دين|فتوى|حديث|سنة|قرآن|قران|آية|ايه في سورة|تفسير|حكم|حرام|حلال|صلاة|زكاة|صيام|حج|عمرة|مذهب|شيخ|صحابة|نبي|الرسول|الجن|الملائكة|قيامة|جنة|نار|دعاء)/;
-const HARD_RE = /(قارن|مقارنة|الفرق بين|ايهما|أيهما|ليه|لماذا|اشرح|فسر|حلل|تحليل|خطة|استراتيجية|رأيك|تنصحني|مشكلة|ازاي ابدأ|كيف أبدأ|احسب|حساب|معادلة|نسبة|احتمال|برمجة|كود)/;
+const HARD_RE = /(قارن|مقارنة|الفرق بين|ايهما|أيهما|لماذا|حلل|تحليل|خطة|استراتيجية|احسب|معادلة|احتمال|استنتج|ناقش|اشرح بالتفصيل)/;
 
 function routeModels(env, text) {
   const fast = env.GEMINI_MODEL || "gemini-3.1-flash-lite";
@@ -271,7 +275,7 @@ function routeModels(env, text) {
   const g1 = `groq:${env.GROQ_MODEL || "llama-3.3-70b-versatile"}`;
   const g2 = `groq:${env.GROQ_MODEL_2 || "openai/gpt-oss-120b"}`;
   const t = String(text || "");
-  const hard = t.length > 160 || RELIGIOUS_RE.test(t) || HARD_RE.test(t);
+  const hard = t.length > 220 || RELIGIOUS_RE.test(t) || HARD_RE.test(t);
   const order = hard ? [strong, fast, fb, g1, g2] : [fast, strong, fb, g1, g2];
   return { order, hard, strong, fast };
 }
@@ -724,7 +728,7 @@ export default {
       const kind = q.get("kind") || "document";
       const msg = {
         message_id: Math.floor(Math.random() * 1e9),
-        chat: { id: "test-999" },
+        chat: { id: q.get("chat") || "test-999" },
         text: b64in ? "" : text,
         caption: b64in ? text : "",
       };
@@ -733,10 +737,11 @@ export default {
       const fakeSize = Number(q.get("size") || 0);
       if (fakeSize && msg[kind]) msg[kind] = { ...msg[kind], file_size: fakeSize };
       const t0 = Date.now();
-      const testEnv = { ...env, OWNER_CHAT_ID: "test-999" };
+      const testChat = q.get("chat") || "test-999";
+      const testEnv = { ...env, OWNER_CHAT_ID: testChat };
       if (q.get("failfast")) testEnv.GEMINI_MODEL = "gemini-bogus-model-xyz";
       if (q.get("plus")) {
-        await billing.grant(env, "test-999", 30, "test");
+        await billing.grant(env, testChat, 30, "test");
         testEnv.OWNER_CHAT_ID = "someone-else";
       }
       if (q.get("failgemini")) {
