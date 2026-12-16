@@ -222,15 +222,16 @@ async function ttsHakim(env, text) {
   if (!env.HAKIM_API_KEY) throw new Error("hakim: no key");
   const deen = DEEN_RE.test(text);
   const voice = deen
-    ? (env.HAKIM_VOICE_FASEEH || "cmok1nvqa000f10ar8rpvncj4")   // خالد الفصيح
-    : (env.HAKIM_VOICE_EGYPT || "cmok1nvqn000j10ar8ljluapq");   // يوسف المصري
+    ? (env.HAKIM_VOICE_FASEEH || "cmok1nvqa000f10ar8rpvncj4")          // خالد الفصيح
+    : (env.HAKIM_VOICE_CLONE || env.HAKIM_VOICE_EGYPT || "cmxpxpm7z05n3d54u6pus8bj0"); // صوت إبراهيم المستنسخ
   const res = await fetch("https://api.tryhakim.ai/v1/audio/speech", {
     method: "POST",
     headers: { "content-type": "application/json", authorization: `Bearer ${env.HAKIM_API_KEY}` },
     body: JSON.stringify({ model: env.HAKIM_MODEL || "hakim-fast-v1", voice, input: ttsNormalize(text).slice(0, 700) }),
   });
   if (!res.ok) throw new Error(`hakim ${res.status}: ${(await res.text()).slice(0, 150)}`);
-  return { b64: toB64(await res.arrayBuffer()), mime: "audio/mpeg", name: "reply.mp3", voice: deen ? "khalid" : "yusuf" };
+  const label = deen ? "khalid" : (voice === (env.HAKIM_VOICE_CLONE || "cmxpxpm7z05n3d54u6pus8bj0") ? "clone-ibrahim" : "yusuf");
+  return { b64: toB64(await res.arrayBuffer()), mime: "audio/mpeg", name: "reply.mp3", voice: label };
 }
 
 async function ttsEasyVoice(env, text) {
@@ -252,23 +253,16 @@ async function ttsEasyVoice(env, text) {
 
 // جوجل الأول، وبعدين Groq، وبعدين EasyVoice، وبعدهم نص
 async function synthesize(env, text, ownerOnly = false) {
-  const errs = [];
-  // صوت صاحب البوت ثابت: Charon من جوجل، ومفيش مزود تاني
-  try { return { b64: await ttsMp3(env, text, ownerOnly ? "charon" : null), mime: "audio/mpeg", name: "reply.mp3" }; }
-  catch (e) { errs.push(String(e)); }
+  // صاحب البوت: Charon من جوجل وبس. أي حد تاني: حكيم (صوت إبراهيم المستنسخ / خالد للدين).
   if (ownerOnly) {
-    // صاحب البوت: Charon أول، ولو مش متاح نجرب حكيم المصري بدل ما يرد نص
-    try { return await ttsHakim(env, text); } catch (e) { errs.push(String(e)); }
-    const err = new Error(errs.join(" | "));
-    err.allQuota = errs.every((x) => /429|quota|rate limit|exceeded/i.test(x));
-    throw err;
+    try { return { b64: await ttsMp3(env, text, "charon"), mime: "audio/mpeg", name: "reply.mp3", voice: "charon" }; }
+    catch (e) {
+      const err = new Error(String(e));
+      err.allQuota = /429|quota|rate limit|exceeded/i.test(String(e));
+      throw err;
+    }
   }
-  for (const fn of [ttsHakim, ttsMicrosoft, ttsGroq, ttsEasyVoice]) {
-    try { return await fn(env, text); } catch (e) { errs.push(String(e)); }
-  }
-  const err = new Error(errs.join(" | "));
-  err.allQuota = errs.every((e) => /429|quota|rate limit|exceeded/i.test(e));
-  throw err;
+  return await ttsHakim(env, text);
 }
 
 async function sendVoice(env, chatId, b64, mime = "audio/mpeg", name = "reply.mp3") {
@@ -750,7 +744,9 @@ async function handleMessage(env, msg) {
   if (bareVoiceAsk && access.plan === "plus") {
     const okQuota = (await billing.consume(env, chatId, "voice")).ok;
     if (okQuota) {
-      const line = "أنا معاك يا إبراهيم، قول اللي عندك وأنا هرد عليك بصوت.";
+      const line = chatId === owner
+        ? "أنا معاك يا إبراهيم، قول اللي عندك وأنا هرد عليك بصوت."
+        : "أنا معاك، قول اللي عندك وأنا هرد عليك بصوت.";
       try {
         const a = await synthesize(env, line, chatId === owner);
         await sendText(env, chatId, line);
@@ -864,6 +860,10 @@ export default {
       const t0 = Date.now();
       const testEnv = { ...env, OWNER_CHAT_ID: "test-999" };
       if (q.get("failfast")) testEnv.GEMINI_MODEL = "gemini-bogus-model-xyz";
+      if (q.get("plus")) {
+        await billing.grant(env, "test-999", 30, "test");
+        testEnv.OWNER_CHAT_ID = "someone-else";
+      }
       if (q.get("failgemini")) {
         testEnv.GEMINI_MODEL = "gemini-bogus-1";
         testEnv.GEMINI_MODEL_STRONG = "gemini-bogus-2";
