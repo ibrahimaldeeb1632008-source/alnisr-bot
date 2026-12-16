@@ -270,6 +270,16 @@ const HARD_RE = /(قارن|مقارنة|الفرق بين|ايهما|أيهما|
 
 const MODEL_LABELS = { auto: "تلقائي (حسب السؤال)", fast: "سريع", strong: "أقوى" };
 
+function MODEL_OPTIONS(env) {
+  return [
+    { key: "fast", model: env.GEMINI_MODEL || "gemini-3.1-flash-lite", label: "gemini flash lite", desc: "أسرع" },
+    { key: "strong", model: env.GEMINI_MODEL_STRONG || "gemini-3.6-flash", label: "gemini 3.6 flash", desc: "أقوى" },
+    { key: "balanced", model: env.GEMINI_MODEL_FALLBACK || "gemini-3.8-flash", label: "gemini 3.8 flash", desc: "متوازن" },
+    { key: "groq1", model: `groq:${env.GROQ_MODEL || "qwen/qwen3.8-27b"}`, label: "qwen على Groq", desc: "بديل" },
+    { key: "groq2", model: `groq:${env.GROQ_MODEL_2 || "openai/gpt-oss-120b"}`, label: "gpt-oss على Groq", desc: "بديل" },
+  ];
+}
+
 function routeModels(env, text, pref = "auto") {
   const fast = env.GEMINI_MODEL || "gemini-3.1-flash-lite";
   const strong = env.GEMINI_MODEL_STRONG || "gemini-3.6-flash";
@@ -278,9 +288,11 @@ function routeModels(env, text, pref = "auto") {
   const g2 = `groq:${env.GROQ_MODEL_2 || "openai/gpt-oss-120b"}`;
   const t = String(text || "");
   const hard = t.length > 220 || RELIGIOUS_RE.test(t) || HARD_RE.test(t);
+  const opts = MODEL_OPTIONS(env);
+  const picked = opts.find((o) => o.key === pref);
+  const rest = opts.map((o) => o.model).filter((m) => !picked || m !== picked.model);
   let order;
-  if (pref === "strong") order = [strong, fast, fb, g1, g2];
-  else if (pref === "fast") order = [fast, strong, fb, g1, g2];
+  if (picked) order = [picked.model, ...rest];
   else order = hard ? [strong, fast, fb, g1, g2] : [fast, strong, fb, g1, g2];
   return { order, hard, strong, fast, pref };
 }
@@ -520,12 +532,29 @@ const LINK_FAIL = "اللينك مش مفتوح معايا، ممكن تبعتل
 
 // ---------------------------------------------------------------- handler
 
+// كلمات مفتاحية بتتحول لأوامر — بشرط إن الرسالة تكون الكلمة لوحدها
+const BARE_MAP = [
+  [/^(اشتراك|الاشتراك|باقات|باقة|باقتي|sub|subscribe|subscription)$/i, "/subscribe"],
+  [/^(حالتي|مستواي|حالة حسابي|status|حدودي|حدي|الحدود|حدود)$/i, "/mystatus"],
+  [/^(موديل|الموديل|model)$/i, "/model"],
+  [/^(مساعدة|مساعده|help|اوامر|أوامر|commands|الاوامر)$/i, "/help"],
+  [/^(وضع الصوت|اعدادات الصوت|إعدادات الصوت|voice settings|voice mode)$/i, "/voice"],
+];
+
+function mapBareCommand(t) {
+  const s = String(t || "").trim().replace(/[\s؟!.،,]+$/g, "");
+  if (!s || s.split(/\s+/).length > 3) return t;
+  for (const [re, cmd] of BARE_MAP) if (re.test(s)) return cmd;
+  return t;
+}
+
 const HELP = "أنا النسر العظيم، مساعدك الشخصي هنا.\nابعتلي أي حاجة: كلام، صورة، أو فويس وأنا أرد عليك.\n\n/new — نبدأ كلام من الأول\n/voice — الفويس: على كل رسالة / على الفويس بس / مقفول\n/model — تختار الموديل (تلقائي / سريع / أقوى)\n/subscribe — الاشتراك والدفع\n/mystatus — حدودك النهاردة\n/help — الرسالة دي";
 
 async function handleMessage(env, msg) {
   const chatId = String(msg?.chat?.id || "");
   if (!chatId) return;
-  const text = (msg.text || "").trim();
+  const text = mapBareCommand((msg.text || "").trim());
+  if (text !== (msg.text || "").trim()) msg = { ...msg, text };
   const kv = env.STATE;
 
   // القفل: صاحب البوت بس (OWNER_CHAT_ID هو الحكم لو موجود)
@@ -580,23 +609,20 @@ async function handleMessage(env, msg) {
 
   if (text.startsWith("/model") || /^\s*(موديل|الموديل|غير الموديل|change model)\s*$/i.test(text)) {
     const cur = (await kv.get(`model:${chatId}`)) || "auto";
-    const kb = {
-      inline_keyboard: [[
-        { text: `${cur === "auto" ? "✅ " : ""}تلقائي (حسب السؤال)`, callback_data: "model:auto" },
-      ], [
-        { text: `${cur === "fast" ? "✅ " : ""}سريع (أسرع رد)`, callback_data: "model:fast" },
-        { text: `${cur === "strong" ? "✅ " : ""}أقوى (أعلى جودة)`, callback_data: "model:strong" },
-      ]],
-    };
+    const rows = [];
+    for (const opt of MODEL_OPTIONS(env)) {
+      const mark = cur === opt.key ? "✅ " : "";
+      rows.push([{ text: `${mark}${opt.label} — ${opt.desc}`, callback_data: `model:${opt.key}` }]);
+    }
+    rows.push([{ text: `${cur === "auto" ? "✅ " : ""}تلقائي — حسب السؤال`, callback_data: "model:auto" }]);
+    const kb = { inline_keyboard: rows };
+    const curLabel = cur === "auto" ? "تلقائي (حسب السؤال)" : (MODEL_OPTIONS(env).find((o) => o.key === cur)?.label || cur);
+    const body = `الموديل الحالي: ${curLabel}\nاختار اللي تحبه:`;
     if (CAPTURE) {
-      CAPTURE.push(`الموديل الحالي: ${MODEL_LABELS[cur] || MODEL_LABELS.auto}\nاختار اللي تحبه:`);
-      CAPTURE.push(`[أزرار: ${kb.inline_keyboard.flat().map((b) => `${b.text} → ${b.callback_data}`).join(" | ")}]`);
+      CAPTURE.push(body);
+      CAPTURE.push(`[أزرار: ${rows.flat().map((b) => `${b.text} → ${b.callback_data}`).join(" | ")}]`);
     } else {
-      await tg(env, "sendMessage", {
-        chat_id: chatId,
-        text: `الموديل الحالي: ${MODEL_LABELS[cur] || MODEL_LABELS.auto}\nاختار اللي تحبه:`,
-        reply_markup: kb,
-      });
+      await tg(env, "sendMessage", { chat_id: chatId, text: body, reply_markup: kb });
     }
     return;
   }
@@ -780,11 +806,13 @@ export default {
       }
       if (q.get("failall")) { testEnv.GEMINI_MODEL = "gemini-bogus-model-xyz"; testEnv.GEMINI_MODEL_STRONG = "gemini-bogus-2"; testEnv.GEMINI_MODEL_FALLBACK = "gemini-bogus-3"; testEnv.GROQ_MODEL = "bogus/groq-1"; testEnv.GROQ_MODEL_2 = "bogus/groq-2"; }
       CAPTURE = [];
+      globalThis.__CAPTURE = CAPTURE;
       try {
         await handleMessage(testEnv, msg);
         const out = CAPTURE;
         CAPTURE = null;
-        return json({ ok: true, ms: Date.now() - t0, sent: out });
+        globalThis.__CAPTURE = null;
+        return json({ ok: true, ms: Date.now() - t0, mapped: mapBareCommand(text), sent: out });
       } catch (err) {
         CAPTURE = null;
         return json({ ok: false, ms: Date.now() - t0, error: String(err).slice(0, 300) }, 500);
@@ -843,9 +871,9 @@ export default {
             const cb = update.callback_query;
             const chatId = String(cb.message?.chat?.id || cb.from?.id || "");
             const pref = String(cb.data).slice(6);
-            if (MODEL_LABELS[pref]) {
+            if (MODEL_LABELS[pref] || MODEL_OPTIONS(env).some((o) => o.key === pref)) {
               await env.STATE.put(`model:${chatId}`, pref);
-              CAPTURE.push(`تم التبديل ✅ الموديل بقى: ${MODEL_LABELS[pref]}\nهتشتغل بيه من أول رسالة جاية.`);
+              CAPTURE.push(`تم التبديل ✅ الموديل بقى: ${lbl}\nهتشتغل بيه من أول رسالة جاية.`);
             }
             return true;
           })())
@@ -902,18 +930,14 @@ export default {
 
     let update;
     try { update = await request.json(); } catch { return json({ ok: false }, 400); }
-    // لو كتب اسم الأمر من غير سلاش (subscribe / اشتراك / باقات) نعتبره أمر
-    const bare = update?.message?.text;
-    if (typeof bare === "string" && /^\s*(subscribe|subscription|اشتراك|باقات|الاشتراك)\s*$/i.test(bare)) {
-      update.message.text = "/subscribe";
-    }
     if (update.callback_query && String(update.callback_query.data || "").startsWith("model:")) {
       const cb = update.callback_query;
       const chatId = String(cb.message?.chat?.id || cb.from?.id || "");
       const pref = String(cb.data).slice(6);
-      if (MODEL_LABELS[pref]) {
+      const lbl = MODEL_LABELS[pref] || MODEL_OPTIONS(env).find((o) => o.key === pref)?.label;
+      if (lbl) {
         await env.STATE.put(`model:${chatId}`, pref);
-        await tg(env, "answerCallbackQuery", { callback_query_id: cb.id, text: `تم: ${MODEL_LABELS[pref]}` });
+        await tg(env, "answerCallbackQuery", { callback_query_id: cb.id, text: `تم: ${lbl}` });
         const kb = {
           inline_keyboard: [[
             { text: `${pref === "auto" ? "✅ " : ""}تلقائي (حسب السؤال)`, callback_data: "model:auto" },
@@ -923,11 +947,11 @@ export default {
           ]],
         };
         if (CAPTURE) {
-          CAPTURE.push(`تم التبديل ✅ الموديل بقى: ${MODEL_LABELS[pref]}\nهتشتغل بيه من أول رسالة جاية.`);
+          CAPTURE.push(`تم التبديل ✅ الموديل بقى: ${lbl}\nهتشتغل بيه من أول رسالة جاية.`);
         } else if (cb.message?.message_id) {
           await tg(env, "editMessageText", {
             chat_id: chatId, message_id: cb.message.message_id,
-            text: `تم التبديل ✅ الموديل بقى: ${MODEL_LABELS[pref]}\nهتشتغل بيه من أول رسالة جاية.`,
+            text: `تم التبديل ✅ الموديل بقى: ${lbl}\nهتشتغل بيه من أول رسالة جاية.`,
             reply_markup: kb,
           });
         }
