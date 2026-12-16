@@ -161,10 +161,10 @@ async function sendVoice(env, chatId, b64, mime = "audio/mpeg", name = "reply.mp
 
 // ---------------------------------------------------------------- persona
 
-function systemPrompt(memory, isOwner = true) {
+function systemPrompt(memory, isOwner = true, history = "") {
   return `LANGUAGE: Egyptian colloquial Arabic is your DEFAULT. Always answer in Egyptian Arabic unless the message is clearly written in another language — a full sentence or at least two clear words in that language (e.g. "hello how are you", "bonjour ça va"). A single word like "hi", "hillo", "ok", "hello", "thanks" is NOT enough: answer in Egyptian Arabic. If unsure, answer in Egyptian Arabic. For a voice note, answer in the language spoken in it.
 
-You are «النسر العظيم» (Al-Nisr Al-Azim), Ibrahim's personal assistant on Telegram.
+You are «النسر العظيم» (Al-Nisr Al-Azim), ${isOwner ? "Ibrahim's" : "the user's"} personal assistant on Telegram.
 
 HOW TO ANSWER (most important):
 1. اتكلم عامية مصرية طبيعية زي صاحب بيكلم صاحبه. جمل قصيرة، كلام بيتقال مش بيتكتب.
@@ -182,6 +182,7 @@ HOW TO ANSWER (most important):
 ${isOwner ? "\nHe is Ibrahim, 18, from Cairo, and runs an Islamic YouTube channel. Use that only if relevant; never volunteer it." : ""}
 Save a fact only if it's durable and personal (name, date, preference, decision), never for ordinary questions — as a separate last line: [[حفظ: ...]]
 
+${history ? `\nآخر المحادثة بينك وبينه (افتكرها واستخدمها لو السؤال بيشاور عليها):\n${history}` : ""}
 Memory: ${memory || "(none)"}`;
 }
 
@@ -195,11 +196,11 @@ function splitReply(reply) {
 
 // ---------------------------------------------------------------- gemini
 
-async function geminiCall(env, parts, memory, prevId, maxOut = MAX_OUT, isOwner = true, modelOverride = null, timeoutMs = null) {
+async function geminiCall(env, parts, memory, prevId, maxOut = MAX_OUT, isOwner = true, modelOverride = null, timeoutMs = null, history = "") {
   const body = {
     model: modelOverride || env.GEMINI_MODEL || "gemini-3.1-flash-lite",
     input: [{ type: "user_input", content: parts }],
-    system_instruction: systemPrompt(memory, isOwner),
+    system_instruction: systemPrompt(memory, isOwner, history),
     generation_config: { max_output_tokens: maxOut || MAX_OUT },
   };
   if (prevId) body.previous_interaction_id = prevId;
@@ -236,7 +237,7 @@ async function geminiCall(env, parts, memory, prevId, maxOut = MAX_OUT, isOwner 
   return { text: text.trim(), id: data.id };
 }
 
-async function groqChat(env, parts, memory, maxOut = MAX_OUT, isOwner = true, model = "llama-3.3-70b-versatile", timeoutMs = null) {
+async function groqChat(env, parts, memory, maxOut = MAX_OUT, isOwner = true, model = "llama-3.3-70b-versatile", timeoutMs = null, history = "") {
   if (!env.GROQ_API_KEY) throw new Error("groq: no key");
   const txt = parts.filter((p) => p.type === "text").map((p) => p.text).join("\n");
   const hasMedia = parts.some((p) => p.type !== "text");
@@ -250,7 +251,7 @@ async function groqChat(env, parts, memory, maxOut = MAX_OUT, isOwner = true, mo
       body: JSON.stringify({
         model,
         messages: [
-          { role: "system", content: systemPrompt(memory, isOwner) },
+          { role: "system", content: systemPrompt(memory, isOwner, history) },
           { role: "user", content: hasMedia ? `${txt}\n\n[المستخدم بعت مرفق مش قادر أشوفه هنا؛ قول له يبعته تاني لو مهم]` : txt },
         ],
         max_completion_tokens: Math.min(Number(maxOut) || MAX_OUT, 1024),
@@ -297,7 +298,7 @@ function routeModels(env, text, pref = "auto") {
   return { order, hard, strong, fast, pref };
 }
 
-async function answerWithChain(env, parts, memory, prevId, maxOut, isOwner, text, audioModel = null, pref = "auto") {
+async function answerWithChain(env, parts, memory, prevId, maxOut, isOwner, text, audioModel = null, pref = "auto", history = "") {
   const hasMedia = parts.some((p) => p.type !== "text");
   const { order: base, hard } = routeModels(env, text, pref);
   // الرسايل الصوتية/الصور محتاجة موديل بيشوف ويسمع، فبيتقدم على غيره
@@ -311,8 +312,8 @@ async function answerWithChain(env, parts, memory, prevId, maxOut, isOwner, text
     const tmo = i === 0 ? Number(env.MODEL_TIMEOUT_MS || 12000) : Number(env.MODEL_TIMEOUT_MS_2 || 6000);
     try {
       const out = m.startsWith("groq:")
-        ? await groqChat(env, parts, memory, maxOut, isOwner, m.slice(5), tmo)
-        : await geminiCall(env, parts, memory, prevId, maxOut, isOwner, m, tmo);
+        ? await groqChat(env, parts, memory, maxOut, isOwner, m.slice(5), tmo, history)
+        : await geminiCall(env, parts, memory, prevId, maxOut, isOwner, m, tmo, history);
       if (out && out.text) {
         if (CAPTURE) CAPTURE.push(`[موديل: ${m}${pref !== "auto" ? ` (اختيار المستخدم: ${pref})` : hard ? " (صعب)" : " (بسيط)"}${errors.length ? ` بعد ${errors.length} فشل: ${errors.join(" ; ")}` : ""}]`);
         return { ...out, model: m, hard, tried: errors.length };
@@ -577,6 +578,9 @@ function mapBareCommand(t) {
   const raw = String(t || "").trim().replace(/[\s؟!.،,؛:]+$/g, "");
   const s = normalizeAr(raw);
   if (!s) return t;
+  // مسح المحادثة
+  if (/(امسح|مسح|انسى|نسي|نسيان)/.test(s) && /(المحادثه|المحادثة|الكلام|الشات|كل حاجه|كل حاجة|الذاكره|الذاكرة)/.test(s)) return "/reset";
+  if (/(ابدأ|ابدا|نبدأ|نبدا)/.test(s) && /(من جديد|من الاول|من الأول|جديده|جديدة)/.test(s)) return "/reset";
   // «خليك بتتكلم صوت» / «رد بصوت» → إعدادات الصوت
   if (/(صوت|فويس|voice)/.test(s) && /(تكلم|بتتكلم|اتكلم|خليك|رد|ترد|كلمني)/.test(s)) return "/voice";
   // «عايز ألغي الاشتراك» → حالة الاشتراك
@@ -705,6 +709,14 @@ async function handleMessage(env, msg) {
     await kv.put(key, "1", { expirationTtl: 86400 });
   }
 
+  if (text.startsWith("/reset") || text.startsWith("/new")) {
+    await kv.delete(`chat:${chatId}`);
+    const memKey2 = chatId === owner ? "memory" : `memory:${chatId}`;
+    await kv.delete(memKey2);
+    await sendText(env, chatId, "تمام، مسحت كل اللي فات. نبدأ من جديد — اسألني أي حاجة.");
+    return;
+  }
+
   if (text.startsWith("/model") || /^\s*(موديل|الموديل|غير الموديل|change model)\s*$/i.test(text)) {
     const cur = (await kv.get(`model:${chatId}`)) || "auto";
     const rows = [];
@@ -746,11 +758,6 @@ async function handleMessage(env, msg) {
     await sendText(env, chatId, `${label}\n(قولي «غيّر الصوت» لو عايز تغيّره)`);
     return;
   }
-  if (text.startsWith("/new") || text.startsWith("/reset")) {
-    await kv.delete(`chat:${chatId}`);
-    await sendText(env, chatId, "تمام، بدأنا صفحة جديدة.");
-    return;
-  }
 
   await tg(env, "sendChatAction", { chat_id: chatId, action: "typing" });
 
@@ -762,7 +769,7 @@ async function handleMessage(env, msg) {
     return;
   }
 
-  const state = (await kv.get(`chat:${chatId}`, "json")) || { iid: null, turns: [] };
+  const state = (await kv.get(`chat:${chatId}`, "json")) || { iid: null, turns: [], summary: "" };
   const memKey = chatId === owner ? "memory" : `memory:${chatId}`;
   const memory = (await kv.get(memKey, "json")) || [];
   const voiceMode = (await kv.get(`voice:${chatId}`)) || env.VOICE_REPLY || "voice";
@@ -804,9 +811,11 @@ async function handleMessage(env, msg) {
   try {
     const hasAudio = parts.some((p) => p.type === "audio");
     const pref = (await kv.get(`model:${chatId}`)) || "auto";
+    const histLines = (state.turns || []).slice(-MAX_TURNS * 2).map(([who, what]) => `${who}: ${what}`).join("\n");
+    const history = [state.summary ? `ملخص الكلام القديم: ${state.summary}` : "", histLines].filter(Boolean).join("\n");
     const out = await answerWithChain(env, parts, memory.join("\n"), state.iid, access.maxOut,
                                  chatId === owner, text,
-                                 hasAudio ? (env.GEMINI_MODEL_AUDIO || "gemini-3.5-flash-lite") : null, pref);
+                                 hasAudio ? (env.GEMINI_MODEL_AUDIO || "gemini-3.5-flash-lite") : null, pref, history);
     reply = out.text;
     newId = out.id || state.iid;
   } catch (err) {
@@ -843,8 +852,24 @@ async function handleMessage(env, msg) {
     await sendText(env, chatId, finalText);
   }
 
-  const turns = (state.turns || []).concat([[ "إبراهيم", note.slice(0, 500) ], [ "النسر العظيم", finalText.slice(0, 500) ]]);
-  await kv.put(`chat:${chatId}`, JSON.stringify({ iid: newId, turns: turns.slice(-MAX_TURNS * 2) }));
+  const who = chatId === owner ? "إبراهيم" : "المستخدم";
+  const turns = (state.turns || []).concat([[who, note.slice(0, 500)], ["النسر العظيم", finalText.slice(0, 500)]]);
+  let summary = state.summary || "";
+  let kept = turns;
+  if (turns.length > MAX_TURNS * 2) {
+    const old = turns.slice(0, turns.length - MAX_TURNS * 2);
+    kept = turns.slice(-MAX_TURNS * 2);
+    // نلخّص القديم في سطرين بالكتير بدل ما الذاكرة تكبر بلا حد
+    try {
+      const oldText = old.map(([a, b]) => `${a}: ${b}`).join("\n").slice(-3000);
+      const out = await geminiCall(env,
+        [{ type: "text", text: `لخّص المحادثة دي في سطرين بالكتير، بالعامية المصرية، وركز على الحقائق المهمة عن المستخدم:\n${oldText}` }],
+        "", null, 160, false, env.GEMINI_MODEL || "gemini-3.1-flash-lite", 8000);
+      if (out.text) summary = (summary ? summary + " " : "") + out.text.replace(/\[\[حفظ:[^\]]*\]\]/g, "").trim();
+      summary = summary.slice(-600);
+    } catch { summary = summary.slice(-600); }
+  }
+  await kv.put(`chat:${chatId}`, JSON.stringify({ iid: newId, turns: kept, summary }));
 }
 
 // ---------------------------------------------------------------- fetch
