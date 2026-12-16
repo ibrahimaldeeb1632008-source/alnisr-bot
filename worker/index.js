@@ -73,7 +73,10 @@ function splitMessage(text, limit = 4000) {
   return chunks;
 }
 
+let CAPTURE = null;
+
 async function sendText(env, chatId, text) {
+  if (CAPTURE) { CAPTURE.push(String(text)); return true; }
   for (const chunk of splitMessage(text)) {
     await tg(env, "sendMessage", { chat_id: chatId, text: chunk, disable_web_page_preview: true });
   }
@@ -110,18 +113,74 @@ async function ttsMp3(env, text) {
   return b64;
 }
 
-async function sendVoice(env, chatId, b64) {
+function toB64(buf) {
+  const bytes = new Uint8Array(buf);
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(bin);
+}
+
+async function ttsGroq(env, text) {
+  if (!env.GROQ_API_KEY) throw new Error("groq: no key");
+  const res = await fetch("https://api.groq.com/openai/v1/audio/speech", {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${env.GROQ_API_KEY}` },
+    body: JSON.stringify({
+      model: env.GROQ_TTS_MODEL || "canopylabs/orpheus-arabic-saudi",
+      voice: env.GROQ_TTS_VOICE || "troy",
+      input: text.slice(0, 400),
+      response_format: "wav",
+    }),
+  });
+  if (!res.ok) throw new Error(`groq ${res.status}: ${(await res.text()).slice(0, 150)}`);
+  return { b64: toB64(await res.arrayBuffer()), mime: "audio/wav", name: "reply.wav" };
+}
+
+async function ttsEasyVoice(env, text) {
+  if (!env.EASYVOICE_API_KEY) throw new Error("easyvoice: no key");
+  const base = (env.EASYVOICE_BASE || "https://easyvoice.ae/api/v1").replace(/\/$/, "");
+  const res = await fetch(`${base}/audio/speech`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${env.EASYVOICE_API_KEY}` },
+    body: JSON.stringify({
+      model: env.EASYVOICE_MODEL || "kokoro",
+      voice: env.EASYVOICE_VOICE || "nova",
+      input: text.slice(0, 400),
+      response_format: "mp3",
+    }),
+  });
+  if (!res.ok) throw new Error(`easyvoice ${res.status}: ${(await res.text()).slice(0, 150)}`);
+  return { b64: toB64(await res.arrayBuffer()), mime: "audio/mpeg", name: "reply.mp3" };
+}
+
+// جوجل الأول، وبعدين Groq، وبعدين EasyVoice، وبعدهم نص
+async function synthesize(env, text) {
+  const errs = [];
+  try { return { b64: await ttsMp3(env, text), mime: "audio/mpeg", name: "reply.mp3" }; }
+  catch (e) { errs.push(String(e)); }
+  for (const fn of [ttsGroq, ttsEasyVoice]) {
+    try { return await fn(env, text); } catch (e) { errs.push(String(e)); }
+  }
+  const err = new Error(errs.join(" | "));
+  err.allQuota = errs.every((e) => /429|quota|rate limit|exceeded/i.test(e));
+  throw err;
+}
+
+async function sendVoice(env, chatId, b64, mime = "audio/mpeg", name = "reply.mp3") {
+  if (CAPTURE) { CAPTURE.push(`[فويس ${mime} ${Math.round((b64.length * 3) / 4)} bytes]`); return true; }
   const bin = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
   const form = new FormData();
   form.append("chat_id", String(chatId));
-  form.append("voice", new Blob([bin], { type: "audio/mpeg" }), "reply.mp3");
+  form.append("voice", new Blob([bin], { type: mime }), name);
   const res = await fetch(`${TG_API(env)}/sendVoice`, { method: "POST", body: form });
   const out = await res.json().catch(() => ({ ok: false }));
   if (out.ok) return true;
   // لو تليجرام رفض الفويس، نبعته كملف صوتي عادي
   const form2 = new FormData();
   form2.append("chat_id", String(chatId));
-  form2.append("audio", new Blob([bin], { type: "audio/mpeg" }), "reply.mp3");
+  form2.append("audio", new Blob([bin], { type: mime }), name);
   form2.append("title", "النسر العظيم");
   const res2 = await fetch(`${TG_API(env)}/sendAudio`, { method: "POST", body: form2 });
   const out2 = await res2.json().catch(() => ({ ok: false }));
@@ -219,7 +278,10 @@ function guessMime(path, fallback) {
   return fallback;
 }
 
-const MAX_MEDIA_BYTES = 3_000_000; // حدود المعالج في الخطة المجانية
+const TG_FILE_LIMIT = 20 * 1024 * 1024;   // أقصى حد تليجرام نفسه على getFile
+const MAX_INLINE_BYTES = 14_000_000;      // أقصى حد يتبعت لجوجل جوّه الطلب
+const TOO_BIG_TG = "الملف أكبر من ٢٠ ميجا، وده أقصى حد تليجرام بيسمح بيه للبوتات.";
+const TOO_BIG_READ = "الملف وصل بس أكبر من اللي أقدر أقراه في رسالة واحدة (١٤ ميجا). ابعته على أجزاء أصغر وأنا أقراه.";
 
 async function buildParts(env, msg) {
   const parts = [];
@@ -236,26 +298,43 @@ async function buildParts(env, msg) {
   }
 
   const media = [];
-  if (msg.voice) media.push([msg.voice.file_id, "voice"]);
-  if (msg.audio) media.push([msg.audio.file_id, "audio"]);
-  if (msg.video_note) media.push([msg.video_note.file_id, "voice"]);
+  if (msg.voice) media.push([msg.voice.file_id, "voice", msg.voice.mime_type]);
+  if (msg.audio) media.push([msg.audio.file_id, "audio", msg.audio.mime_type]);
+  if (msg.video_note) media.push([msg.video_note.file_id, "voice", msg.video_note.mime_type]);
+  if (msg.video) media.push([msg.video.file_id, "video", msg.video.mime_type]);
+  if (msg.document) media.push([msg.document.file_id, "document", msg.document.mime_type]);
   if (msg.photo) {
     // نختار أكبر مقاس لحد 1280 بكسل: كفاية للفهم وأخف على المعالج
     const sorted = [...msg.photo].sort((a, b) => (a.width || 0) - (b.width || 0));
     const pick = sorted.find((p) => (p.width || 0) >= 900 && (p.width || 0) <= 1280) || sorted[Math.min(1, sorted.length - 1)];
-    media.push([pick.file_id, "photo"]);
+    media.push([pick.file_id, "photo", "image/jpeg"]);
   }
 
-  for (const [fileId, kind] of media) {
+  for (const [fileId, kind, srcMime] of media) {
     try {
-      const { buf, path } = await fetchTelegramFile(env, fileId);
-      if (buf.length > MAX_MEDIA_BYTES) {
-        parts.push({ type: "text", text: `[الملف اللي بعته (${kind}) كبير أوي عليّا، اطلب منه يبعته أقصر]` });
+      const direct = [msg.document, msg.video, msg.audio, msg.voice].find((f) => f && f.__b64)
+        || (msg.photo || []).find((p) => p && p.__b64);
+      const { buf, path } = direct
+        ? { buf: Uint8Array.from(atob(direct.__b64), (c) => c.charCodeAt(0)), path: "test.bin" }
+        : await fetchTelegramFile(env, fileId);
+      if (buf.length > TG_FILE_LIMIT) {
+        parts.push({ type: "text", text: `[الملف اللي بعته (${kind}) أكبر من ٢٠ ميجا، وهو أقصى حد تليجرام. قول له الجملة دي بالظبط: ${TOO_BIG_TG}]` });
+        continue;
+      }
+      if (buf.length > MAX_INLINE_BYTES) {
+        parts.push({ type: "text", text: `[الملف اللي بعته (${kind}) أكبر من اللي تقدر تقراه (١٤ ميجا). قول له: ${TOO_BIG_READ}]` });
         continue;
       }
       if (kind === "photo") {
         parts.push({ type: "image", data: b64(buf), mime_type: guessMime(path, "image/jpeg") });
         note += " [صورة]";
+      } else if (kind === "video" || kind === "document") {
+        const mime = srcMime || guessMime(path, "application/octet-stream");
+        const pType = kind === "video" ? "video"
+          : mime.startsWith("image/") ? "image"
+          : mime.startsWith("audio/") ? "audio" : "document";
+        parts.push({ type: pType, data: b64(buf), mime_type: mime });
+        note += kind === "video" ? " [فيديو]" : " [ملف]";
       } else {
         parts.push({ type: "audio", data: b64(buf), mime_type: guessMime(path, "audio/ogg") });
         note += " [فويس]";
@@ -267,6 +346,120 @@ async function buildParts(env, msg) {
   if (!parts.length) parts.push({ type: "text", text: "(رسالة فاضية)" });
   return { parts, note: note.trim() };
 }
+
+// ---------------------------------------------------------------- links
+
+function htmlToText(html) {
+  let h = String(html || "");
+  h = h.replace(/<script[\s\S]*?<\/script>/gi, " ")
+       .replace(/<style[\s\S]*?<\/style>/gi, " ")
+       .replace(/<noscript[\s\S]*?<\/noscript>/gi, " ")
+       .replace(/<!--[\s\S]*?-->/g, " ");
+  const title = (h.match(/<title[^>]*>([\s\S]*?)<\/title>/i) || [])[1] || "";
+  const desc = (h.match(/<meta[^>]+name=["']description["'][^>]+content=["']([^"']*)["']/i) || [])[1]
+    || (h.match(/<meta[^>]+property=["']og:description["'][^>]+content=["']([^"']*)["']/i) || [])[1] || "";
+  h = h.replace(/<br\s*\/?>/gi, "\n").replace(/<\/(p|div|li|h[1-6]|tr)>/gi, "\n").replace(/<[^>]+>/g, " ");
+  h = h.replace(/&nbsp;/g, " ").replace(/&amp;/g, "&").replace(/&quot;/g, '"').replace(/&#39;/g, "'")
+       .replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&[a-z]+;/gi, " ");
+  h = h.replace(/[ \t\r\f\v]+/g, " ").replace(/\n\s*\n+/g, "\n").trim();
+  const un = (t) => String(t).replace(/&amp;/g, "&").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").trim();
+  return { title: un(title), desc: un(desc), text: h };
+}
+
+async function youtubeTranscript(html) {
+  const m = html.match(/"captionTracks":\[\{.*?"baseUrl":"(.*?)"/);
+  if (!m) return "";
+  const url = m[1].replace(/\\u0026/g, "&");
+  try {
+    const r = await fetch(url, { headers: { "user-agent": "Mozilla/5.0" } });
+    if (!r.ok) return "";
+    const xml = await r.text();
+    const parts = [...xml.matchAll(/<text[^>]*>([\s\S]*?)<\/text>/g)].map((x) => x[1]);
+    return htmlToText(parts.join(" ")).text.slice(0, 6000);
+  } catch { return ""; }
+}
+
+function ytId(url) {
+  const m = String(url).match(/(?:v=|youtu\.be\/|shorts\/|embed\/)([A-Za-z0-9_-]{11})/);
+  return m ? m[1] : "";
+}
+
+async function youtubeFallback(id) {
+  const out = { title: "", desc: "", text: "", partial: true };
+  try {
+    const r = await fetch(`https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=${id}&format=json`);
+    if (r.ok) {
+      const j = await r.json();
+      out.title = j.title || "";
+      out.desc = `القناة: ${j.author_name || ""}`;
+    }
+  } catch {}
+  try {
+    const r = await fetch("https://www.youtube.com/youtubei/v1/player?key=AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8", {
+      method: "POST",
+      headers: { "content-type": "application/json", "user-agent": "com.google.android.youtube/19.09.37 (Linux; U; Android 11) gzip" },
+      body: JSON.stringify({ context: { client: { clientName: "ANDROID", clientVersion: "19.09.37", androidSdkVersion: 30, hl: "ar" } }, videoId: id }),
+    });
+    if (r.ok) {
+      const j = await r.json();
+      const vd = j?.videoDetails || {};
+      if (vd.title) out.title = vd.title;
+      if (vd.shortDescription) out.desc = `${out.desc}\n${vd.shortDescription}`.trim().slice(0, 1500);
+      const tracks = j?.captions?.playerCaptionsTracklistRenderer?.captionTracks || [];
+      const ar = tracks.find((t) => /^ar/.test(t.languageCode)) || tracks[0];
+      if (ar?.baseUrl) {
+        const tr = await fetch(ar.baseUrl);
+        if (tr.ok) {
+          const xml = await tr.text();
+          const txt = [...xml.matchAll(/<text[^>]*>([\s\S]*?)<\/text>/g)].map((x) => x[1]).join(" ");
+          out.text = htmlToText(txt).text.slice(0, 6000);
+        }
+      }
+    }
+  } catch {}
+  if (!out.title && !out.text) throw new Error("youtube: no data");
+  return out;
+}
+
+async function readLink(url) {
+  let res;
+  try {
+    res = await fetch(url, {
+      headers: {
+        "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+        "accept-language": "ar,en;q=0.8",
+      },
+      redirect: "follow",
+    });
+  } catch (e) {
+    const id = ytId(url);
+    if (id) return youtubeFallback(id);
+    throw e;
+  }
+  if (!res.ok) {
+    const id = ytId(url);
+    if (id) return youtubeFallback(id);
+    throw new Error(`http ${res.status}`);
+  }
+  const type = res.headers.get("content-type") || "";
+  if (type.includes("application/pdf") || url.toLowerCase().endsWith(".pdf")) {
+    return { title: "", desc: "", text: "[ملف PDF — مش قادر أقراه من اللينك، اطلب منه يبعته كملف]", pdf: true };
+  }
+  if (!type.includes("text/html") && !type.includes("text/plain")) throw new Error(`type ${type}`);
+  const html = (await res.text()).slice(0, 800000);
+  const page = htmlToText(html);
+  let extra = "";
+  if (/youtube\.com|youtu\.be/i.test(url)) {
+    const d = (html.match(/"shortDescription":"(.*?)","/) || [])[1] || "";
+    if (d) page.desc = d.replace(/\\n/g, "\n").replace(/\\"/g, '"').slice(0, 1500);
+    extra = await youtubeTranscript(html);
+  }
+  const body = (extra || page.text).slice(0, 8000);
+  return { title: page.title, desc: page.desc, text: body };
+}
+
+const URL_RE = /https?:\/\/[^\s<>"']+/gi;
+const LINK_FAIL = "اللينك مش مفتوح معايا، ممكن تبعتلي النص أو صورة من الصفحة وأنا أرد عليك.";
 
 // ---------------------------------------------------------------- handler
 
@@ -290,6 +483,36 @@ async function handleMessage(env, msg) {
 
   // لو المستخدم في وسط إرسال إيصال تحويل، الرسالة بتاعت الإيصال بتروح لصاحب البوت
   if (await billing.handleReceiptMessage(env, msg)) return;
+
+  // اللينكات: نفتحها ونقرا محتواها قبل ما نسأل الموديل
+  const urls = (text.match(URL_RE) || []).slice(0, 2);
+  if (urls.length) {
+    const chunks = [];
+    for (const u of urls) {
+      try {
+        const page = await readLink(u);
+        if (page.pdf) { chunks.push(`[لينك PDF: ${u}]`); continue; }
+        chunks.push(`[محتوى اللينك ${u}]\nالعنوان: ${page.title}\nالوصف: ${page.desc}\nالنص:\n${page.text}`);
+      } catch (e) {
+        chunks.push(`[اللينك ${u} مش مقروء: ${String(e).slice(0, 80)}]`);
+      }
+    }
+    const allFailed = chunks.length > 0 && chunks.every((c) => c.includes("مش مقروء"));
+    if (allFailed) {
+      await sendText(env, chatId, CAPTURE ? `${LINK_FAIL}\n[debug: ${chunks[0].slice(0, 200)}]` : LINK_FAIL);
+      return;
+    }
+    if (chunks.length) msg = { ...msg, text: `${text}\n\n${chunks.join("\n\n")}` };
+  }
+
+  // حد الملفات: تليجرام نفسه بيسمح للبوت بملفات لحد ٢٠ ميجا
+  const bigFile = [msg.document, msg.video, msg.audio, msg.voice].find(
+    (f) => f && (f.file_size || 0) > TG_FILE_LIMIT,
+  );
+  if (bigFile) {
+    await sendText(env, chatId, TOO_BIG_TG);
+    return;
+  }
 
   // منع تكرار نفس الرسالة (تليجرام بيعيدها لو الرد اتأخر)
   if (msg.message_id) {
@@ -338,10 +561,34 @@ async function handleMessage(env, msg) {
   const state = (await kv.get(`chat:${chatId}`, "json")) || { iid: null, turns: [] };
   const memKey = chatId === owner ? "memory" : `memory:${chatId}`;
   const memory = (await kv.get(memKey, "json")) || [];
+  const voiceMode = (await kv.get(`voice:${chatId}`)) || env.VOICE_REPLY || "voice";
+  const bareVoiceAsk = /^\s*(فويس|صوت|voice|رد صوتي|رد بالصوت|عايز فويس|ابعت فويس|قول بصوتك)\s*[؟!.،]*\s*$/i.test(text);
+  const voiceAsk = asksForVoice(text);
+  if (voiceAsk && access.plan !== "plus") {
+    await sendText(env, chatId, "الرد الصوتي متاح في باقة النسر+ بس. تكتب /subscribe وتشوف الباقات.");
+    if (bareVoiceAsk) return;
+  }
+  if (bareVoiceAsk && access.plan === "plus") {
+    const okQuota = (await billing.consume(env, chatId, "voice")).ok;
+    if (okQuota) {
+      const line = "أنا معاك يا إبراهيم، قول اللي عندك وأنا هرد عليك بصوت.";
+      try {
+        const a = await synthesize(env, line);
+        await sendText(env, chatId, line);
+        await sendVoice(env, chatId, a.b64, a.mime, a.name);
+      } catch (e) {
+        await sendText(env, chatId, e.allQuota
+          ? "الفويس مش متاح دلوقتي (حصة الصوت خلصت)، هرد عليك كتابة النهاردة. بكرة يرجع عادي."
+          : "الصوت مش راضي يتولّد دلوقتي، هرد عليك كتابة.");
+      }
+    } else {
+      await sendText(env, chatId, "حصة الفويس بتاعتك خلصت النهاردة، هرد عليك كتابة. بكرة ترجع.");
+    }
+    return;
+  }
   const built = await buildParts(env, msg);
   const parts = built.parts;
   const note = built.note;
-  const voiceAsk = asksForVoice(text);
   if (voiceAsk) {
     parts.push({ type: "text", text: "[المستخدم طلب رد صوتي. رد بجملة قصيرة تنفع تتقال بالصوت.]" });
   }
@@ -367,30 +614,6 @@ async function handleMessage(env, msg) {
     await kv.put(memKey, JSON.stringify(memory.slice(-60)));
   }
 
-  const voiceMode = (await kv.get(`voice:${chatId}`)) || env.VOICE_REPLY || "voice";
-  const bareVoiceAsk = /^\s*(فويس|صوت|voice|رد صوتي|رد بالصوت|عايز فويس|ابعت فويس|قول بصوتك)\s*[؟!.،]*\s*$/i.test(text);
-  if (voiceAsk && access.plan !== "plus") {
-    await sendText(env, chatId, "الرد الصوتي متاح في باقة النسر+ بس. تكتب /subscribe وتشوف الباقات.");
-    if (bareVoiceAsk) return;
-  }
-  if (bareVoiceAsk && access.plan === "plus") {
-    const okQuota = (await billing.consume(env, chatId, "voice")).ok;
-    if (okQuota) {
-      const line = "أنا معاك يا إبراهيم، قول اللي عندك وأنا هرد عليك بصوت.";
-      try {
-        const b64 = await ttsMp3(env, line);
-        await sendText(env, chatId, line);
-        await sendVoice(env, chatId, b64);
-      } catch (e) {
-        await sendText(env, chatId, /429|quota|rate limit/i.test(String(e))
-          ? "الفويس مش متاح دلوقتي (حصة الصوت خلصت)، هرد عليك كتابة النهاردة. بكرة يرجع عادي."
-          : "الصوت مش راضي يتولّد دلوقتي، هرد عليك كتابة.");
-      }
-    } else {
-      await sendText(env, chatId, "حصة الفويس بتاعتك خلصت النهاردة، هرد عليك كتابة. بكرة ترجع.");
-    }
-    return;
-  }
   const wantsVoiceRaw = voiceMode === "always"
     || (voiceMode === "voice" && (msg.voice || msg.audio || msg.video_note));
   // الفويس للمشتركين بس، وبيتحسب من حصة الفويس اليومية
@@ -399,12 +622,12 @@ async function handleMessage(env, msg) {
   if (wantsVoice) {
     // النص يطلع على طول، والصوت بيتجهز في نفس الوقت
     let ttsErr = null;
-    const ttsPromise = ttsMp3(env, finalText).catch((e) => { ttsErr = String(e); return null; });
+    const ttsPromise = synthesize(env, finalText).catch((e) => { ttsErr = e; return null; });
     await sendText(env, chatId, finalText);
-    const b64 = await ttsPromise;
-    if (b64) {
-      try { await sendVoice(env, chatId, b64); } catch (err) { /* النص وصل خلاص */ }
-    } else if (/429|quota|rate limit|exceeded/i.test(ttsErr || "")) {
+    const audio = await ttsPromise;
+    if (audio) {
+      try { await sendVoice(env, chatId, audio.b64, audio.mime, audio.name); } catch (err) { /* النص وصل خلاص */ }
+    } else if (ttsErr && ttsErr.allQuota) {
       await sendText(env, chatId, "الفويس مش متاح دلوقتي (حصة الصوت خلصت)، هرد عليك كتابة النهاردة. بكرة يرجع عادي.");
     } else if (ttsErr) {
       await sendText(env, chatId, "الصوت مش راضي يتولّد دلوقتي، هرد عليك كتابة.");
@@ -434,6 +657,39 @@ export default {
     }
 
     // فحص داخلي: بيستخدم نفس مسار Gemini ويوري الزمن
+    if (url.pathname === "/testmsg") {
+      if (env.WEBHOOK_SECRET && request.headers.get("x-secret") !== env.WEBHOOK_SECRET) {
+        return json({ ok: false }, 403);
+      }
+      const q = url.searchParams;
+      const text = q.get("text") || "";
+      const b64in = q.get("b64") || "";
+      const mime = q.get("mime") || "";
+      const kind = q.get("kind") || "document";
+      const msg = {
+        message_id: Math.floor(Math.random() * 1e9),
+        chat: { id: "test-999" },
+        text: b64in ? "" : text,
+        caption: b64in ? text : "",
+      };
+      if (b64in && kind === "photo") msg.photo = [{ file_id: "TEST", width: 1024, height: 1024, mime_type: mime, __b64: b64in }];
+      else if (b64in) msg[kind] = { file_id: "TEST", file_size: Math.round((b64in.length * 3) / 4), mime_type: mime, __b64: b64in };
+      const fakeSize = Number(q.get("size") || 0);
+      if (fakeSize && msg[kind]) msg[kind] = { ...msg[kind], file_size: fakeSize };
+      const t0 = Date.now();
+      const testEnv = { ...env, OWNER_CHAT_ID: "test-999" };
+      CAPTURE = [];
+      try {
+        await handleMessage(testEnv, msg);
+        const out = CAPTURE;
+        CAPTURE = null;
+        return json({ ok: true, ms: Date.now() - t0, sent: out });
+      } catch (err) {
+        CAPTURE = null;
+        return json({ ok: false, ms: Date.now() - t0, error: String(err).slice(0, 300) }, 500);
+      }
+    }
+
     if (url.pathname === "/selftest") {
       if (env.WEBHOOK_SECRET && request.headers.get("x-secret") !== env.WEBHOOK_SECRET) {
         return json({ ok: false }, 403);
