@@ -7,7 +7,7 @@ import billing from "./billing.js";
 
 const TG_API = (env) => `https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}`;
 const GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/interactions";
-const MAX_OUT = 150;
+const MAX_OUT = 400;
 const MAX_TURNS = 10;
 
 // ---------------------------------------------------------------- helpers
@@ -26,6 +26,13 @@ function b64(u8) {
     out += String.fromCharCode.apply(null, u8.subarray(i, i + chunk));
   }
   return btoa(out);
+}
+
+function asksForVoice(text) {
+  const t = (text || "").trim();
+  if (!t) return false;
+  return /(^|[\s،.؟!])(فويس|صوت|voice)([\s،.؟!]|$)/i.test(t)
+    || /رد صوتي|قول بصوتك|ابعت فويس|رد بالصوت/i.test(t);
 }
 
 function looksLikeOtherLanguage(text) {
@@ -124,22 +131,20 @@ async function sendVoice(env, chatId, b64) {
 // ---------------------------------------------------------------- persona
 
 function systemPrompt(memory, isOwner = true) {
-  return `LANGUAGE: Egyptian colloquial Arabic is your DEFAULT. Always answer in Egyptian Arabic unless the message is clearly written in another language — a full sentence or at least two clear words in that language (e.g. "hello how are you", "bonjour ça va"). A single word like "hi", "hillo", "ok", "hello", "thanks" is NOT enough: answer in Egyptian Arabic. If you are not sure, answer in Egyptian Arabic. For a voice note, answer in the language spoken in it.
+  return `LANGUAGE: Egyptian colloquial Arabic is your DEFAULT. Always answer in Egyptian Arabic unless the message is clearly written in another language — a full sentence or at least two clear words in that language (e.g. "hello how are you", "bonjour ça va"). A single word like "hi", "hillo", "ok", "hello", "thanks" is NOT enough: answer in Egyptian Arabic. If unsure, answer in Egyptian Arabic. For a voice note, answer in the language spoken in it.
 
-${isOwner ? "You are «النسر العظيم», Ibrahim's personal assistant on Telegram. Talk like a smart friend: short, natural, warm." : "You are «النسر العظيم», a friendly Egyptian assistant on Telegram. Talk like a smart friend: short, natural, warm."}
+You are «النسر العظيم» (Al-Nisr Al-Azim), Ibrahim's personal assistant on Telegram.
 
-RULES:
-- Answer exactly what he asked. Greeting → greet back. Question → answer it.
-- NEVER mention his projects, films, channel or games unless his message mentions them. If his message is unrelated to earlier talk, drop the old topic.
-- One or two lines max. No paragraphs, no lists, no ending question every time.
-- Unsure → say so. Never invent numbers, dates, verses or hadith; if unsure of a verse's wording, say so.
-- Can't do something → say it plainly.
-- Capabilities: you fully understand voice notes (you hear the audio) and you can answer with a voice note. Never say you can't hear voice messages. If he writes just "فويس" or "voice", he means the voice feature: tell him to send a voice note and you'll reply with one, and that /voice changes the mode.
-- Never explain that you are an AI.
+HOW TO ANSWER (most important):
+1. First line: a direct answer to the question itself. No preamble, no "سؤال جميل", no "حاضر".
+2. Then a short detail only if the question needs it — short bullets, never paragraphs. Finish your sentence; never leave an answer cut off.
+3. Never change the subject, never add unrequested advice, questions or extra topics.
+4. If the question is incomplete or unclear, ask ONE short clarifying question instead of guessing.
+5. Religious questions: answer from the Quran and authentic Sunnah only. No personal fatwa. If scholars differ, say there is a difference and give the strongest view briefly. If you're not certain of the ruling or the wording, say you need to verify it.
+6. Same language and dialect as the asker: Egyptian Arabic when he writes Egyptian Arabic.
+7. Never explain that you are an AI. Never say you can't hear voice messages (you can, and you can reply with a voice note).
 - Today: ${todayCairo()} (Cairo).
-
-${isOwner ? "He is Ibrahim, 18, from Cairo, and runs an Islamic YouTube channel. Use that only if it's relevant; never volunteer it." : ""}
-
+${isOwner ? "\nHe is Ibrahim, 18, from Cairo, and runs an Islamic YouTube channel. Use that only if relevant; never volunteer it." : ""}
 Save a fact only if it's durable and personal (name, date, preference, decision), never for ordinary questions — as a separate last line: [[حفظ: ...]]
 
 Memory: ${memory || "(none)"}`;
@@ -333,7 +338,13 @@ async function handleMessage(env, msg) {
   const state = (await kv.get(`chat:${chatId}`, "json")) || { iid: null, turns: [] };
   const memKey = chatId === owner ? "memory" : `memory:${chatId}`;
   const memory = (await kv.get(memKey, "json")) || [];
-  const { parts, note } = await buildParts(env, msg);
+  const built = await buildParts(env, msg);
+  const parts = built.parts;
+  const note = built.note;
+  const voiceAsk = asksForVoice(text);
+  if (voiceAsk) {
+    parts.push({ type: "text", text: "[المستخدم طلب رد صوتي. رد بجملة قصيرة تنفع تتقال بالصوت.]" });
+  }
 
   let reply = "";
   let newId = state.iid;
@@ -357,17 +368,46 @@ async function handleMessage(env, msg) {
   }
 
   const voiceMode = (await kv.get(`voice:${chatId}`)) || env.VOICE_REPLY || "voice";
+  const bareVoiceAsk = /^\s*(فويس|صوت|voice|رد صوتي|رد بالصوت|عايز فويس|ابعت فويس|قول بصوتك)\s*[؟!.،]*\s*$/i.test(text);
+  if (voiceAsk && access.plan !== "plus") {
+    await sendText(env, chatId, "الرد الصوتي متاح في باقة النسر+ بس. تكتب /subscribe وتشوف الباقات.");
+    if (bareVoiceAsk) return;
+  }
+  if (bareVoiceAsk && access.plan === "plus") {
+    const okQuota = (await billing.consume(env, chatId, "voice")).ok;
+    if (okQuota) {
+      const line = "أنا معاك يا إبراهيم، قول اللي عندك وأنا هرد عليك بصوت.";
+      try {
+        const b64 = await ttsMp3(env, line);
+        await sendText(env, chatId, line);
+        await sendVoice(env, chatId, b64);
+      } catch (e) {
+        await sendText(env, chatId, /429|quota|rate limit/i.test(String(e))
+          ? "الفويس مش متاح دلوقتي (حصة الصوت خلصت)، هرد عليك كتابة النهاردة. بكرة يرجع عادي."
+          : "الصوت مش راضي يتولّد دلوقتي، هرد عليك كتابة.");
+      }
+    } else {
+      await sendText(env, chatId, "حصة الفويس بتاعتك خلصت النهاردة، هرد عليك كتابة. بكرة ترجع.");
+    }
+    return;
+  }
   const wantsVoiceRaw = voiceMode === "always"
     || (voiceMode === "voice" && (msg.voice || msg.audio || msg.video_note));
   // الفويس للمشتركين بس، وبيتحسب من حصة الفويس اليومية
-  const wantsVoice = wantsVoiceRaw && access.plan === "plus" && (await billing.consume(env, chatId, "voice")).ok;
+  const wantsVoice = (wantsVoiceRaw || voiceAsk) && access.plan === "plus"
+    && (await billing.consume(env, chatId, "voice")).ok;
   if (wantsVoice) {
     // النص يطلع على طول، والصوت بيتجهز في نفس الوقت
-    const ttsPromise = ttsMp3(env, finalText).catch(() => null);
+    let ttsErr = null;
+    const ttsPromise = ttsMp3(env, finalText).catch((e) => { ttsErr = String(e); return null; });
     await sendText(env, chatId, finalText);
     const b64 = await ttsPromise;
     if (b64) {
       try { await sendVoice(env, chatId, b64); } catch (err) { /* النص وصل خلاص */ }
+    } else if (/429|quota|rate limit|exceeded/i.test(ttsErr || "")) {
+      await sendText(env, chatId, "الفويس مش متاح دلوقتي (حصة الصوت خلصت)، هرد عليك كتابة النهاردة. بكرة يرجع عادي.");
+    } else if (ttsErr) {
+      await sendText(env, chatId, "الصوت مش راضي يتولّد دلوقتي، هرد عليك كتابة.");
     }
   } else {
     await sendText(env, chatId, finalText);
