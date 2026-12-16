@@ -433,6 +433,11 @@ export default {
 
     let update;
     try { update = await request.json(); } catch { return json({ ok: false }, 400); }
+    // لو كتب اسم الأمر من غير سلاش (subscribe / اشتراك / باقات) نعتبره أمر
+    const bare = update?.message?.text;
+    if (typeof bare === "string" && /^\s*(subscribe|subscription|اشتراك|باقات|الاشتراك)\s*$/i.test(bare)) {
+      update.message.text = "/subscribe";
+    }
     if (await billing.handleUpdate(env, update)) return json({ ok: true });
     if (update.message) ctx.waitUntil(handleMessage(env, update.message));
     return json({ ok: true });
