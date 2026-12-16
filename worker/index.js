@@ -577,6 +577,12 @@ function mapBareCommand(t) {
   const raw = String(t || "").trim().replace(/[\s؟!.،,؛:]+$/g, "");
   const s = normalizeAr(raw);
   if (!s) return t;
+  // «خليك بتتكلم صوت» / «رد بصوت» → إعدادات الصوت
+  if (/(صوت|فويس|voice)/.test(s) && /(تكلم|بتتكلم|اتكلم|خليك|رد|ترد|كلمني)/.test(s)) return "/voice";
+  // «عايز ألغي الاشتراك» → حالة الاشتراك
+  if (/(الغاء|الغي|الغى|اوقف|ايقاف)/.test(s) && /(اشتراك)/.test(s)) return "/mystatus";
+  // «اشترك إزاي؟» / «إزاي أشترك» → نفس رسالة الباقات على طول
+  if (/(اشتراك|اشترك)/.test(s) && /(ازاي|إزاي|كيف|طريقه|طريقة|خطوات)/.test(s)) return "/subscribe";
   // أسئلة حالة الاشتراك: «اشتراكي خلص امتى؟»
   if (/(اشتراكي|الاشتراك بتاعي)/.test(s) && /(خلص|باقي|فاضل|امتي|متي|لحد|لغايه|بينتهي)/.test(s)) return "/mystatus";
   const words = s.split(" ");
@@ -587,13 +593,66 @@ function mapBareCommand(t) {
   return t;
 }
 
-const HELP = "أنا النسر العظيم، مساعدك الشخصي هنا.\nابعتلي أي حاجة: كلام، صورة، أو فويس وأنا أرد عليك.\n\n/new — نبدأ كلام من الأول\n/voice — الفويس: على كل رسالة / على الفويس بس / مقفول\n/model — تختار الموديل (تلقائي / سريع / أقوى)\n/subscribe — الاشتراك والدفع\n/mystatus — حدودك النهاردة\n/help — الرسالة دي";
+const INTENT_PROMPT = `صنّف رسالة المستخدم لنية واحدة. رجّع JSON فقط بالشكل: {"intent":"...","confidence":0.0}
+النوايا المسموحة:
+- subscribe: عايز يشترك، أو بيسأل عن الباقات/الأسعار/طريقة الدفع/إزاي يشترك.
+- status: بيسأل عن اشتراكه هو أو حالته أو حدوده أو فاضل له كام أو امتى يخلص.
+- voice: عايز يغيّر الصوت، أو يخلي البوت يرد بصوت، أو يقفل الصوت.
+- model: عايز يغيّر الموديل أو يختار موديل.
+- help: عايز مساعدة أو يسأل البوت بيعمل إيه أو الأوامر المتاحة.
+- chat: أي كلام أو سؤال عادي (ده الافتراضي لو مش متأكد).
+confidence رقم من 0 لـ1. لو الرسالة سؤال معرفي عادي (دين، تاريخ، حساب، نصيحة) خليها chat بثقة عالية.`;
+
+async function detectIntent(env, text) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), Number(env.INTENT_TIMEOUT_MS || 5000));
+  try {
+    const res = await fetch(GEMINI_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-goog-api-key": env.GEMINI_API_KEY },
+      body: JSON.stringify({
+        model: env.GEMINI_MODEL || "gemini-3.1-flash-lite",
+        input: [{ type: "user_input", content: [{ type: "text", text: String(text).slice(0, 300) }] }],
+        system_instruction: INTENT_PROMPT,
+        generation_config: { max_output_tokens: 80 },
+      }),
+      signal: ctl.signal,
+    });
+    if (!res.ok) return { intent: "chat", confidence: 0 };
+    const data = await res.json();
+    let out = "";
+    for (const step of data.steps || []) {
+      if (step.type !== "model_output") continue;
+      for (const c of step.content || []) if (c.type === "text" && c.text) out += c.text;
+    }
+    const m = out.match(/\{[\s\S]*\}/);
+    if (!m) return { intent: "chat", confidence: 0 };
+    const j = JSON.parse(m[0]);
+    return { intent: String(j.intent || "chat"), confidence: Number(j.confidence || 0) };
+  } catch { return { intent: "chat", confidence: 0 }; }
+  finally { clearTimeout(timer); }
+}
+
+const META_HINT = /(اشتراك|اشترك|باقات|باقه|حالتي|حسابي|حدود|فاضل|صوت|فويس|voice|موديل|مساعد|help|ساعدني|غيّر|غير|بدّل|بدل)/;
+
+const HELP = "أنا النسر العظيم، مساعدك الشخصي هنا.\nابعتلي أي حاجة: كلام، صورة، فويس، ملف، أو لينك وأنا أرد عليك.\n\nعايز تشترك أو تعرف باقاتك؟ اسألني عادي.\nعايز تغيّر الصوت أو الموديل أو تعرف حدودك؟ قولي وأنا أظبطها.\nعايز نبدأ كلام من الأول؟ قول «ابدأ من جديد».";
 
 async function handleMessage(env, msg) {
   const chatId = String(msg?.chat?.id || "");
   if (!chatId) return;
-  const text = mapBareCommand((msg.text || "").trim());
-  if (text !== (msg.text || "").trim()) msg = { ...msg, text };
+  let text = mapBareCommand((msg.text || "").trim());
+  // طبقة فهم النية: بتشتغل للرسايل القصيرة أو اللي فيها إشارة لأمر
+  const rawText = (msg.text || "").trim();
+  if (!text.startsWith("/") && rawText && !msg.voice && !msg.audio && !msg.document && !msg.video && !msg.photo) {
+    const words = normalizeAr(rawText).split(" ").filter(Boolean);
+    if (words.length <= 5 || META_HINT.test(normalizeAr(rawText))) {
+      const det = await detectIntent(env, rawText);
+      const map = { subscribe: "/subscribe", status: "/mystatus", voice: "/voice", model: "/model", help: "/help" };
+      if (det.intent !== "chat" && det.confidence >= 0.6 && map[det.intent]) text = map[det.intent];
+      if (CAPTURE) CAPTURE.push(`[نية: ${det.intent} (ثقة ${det.confidence})]`);
+    }
+  }
+  if (text !== rawText) msg = { ...msg, text };
   const kv = env.STATE;
 
   // القفل: صاحب البوت بس (OWNER_CHAT_ID هو الحكم لو موجود)
@@ -684,7 +743,7 @@ async function handleMessage(env, msg) {
     const label = next === "always" ? "هرد بفويس على كل رسالة"
       : next === "voice" ? "هرد بفويس لما تبعتلي فويس، ونص لما تكتب"
       : "الفويس مقفول، هرد نص بس";
-    await sendText(env, chatId, `${label}\n(/voice تغيّر الوضع)`);
+    await sendText(env, chatId, `${label}\n(قولي «غيّر الصوت» لو عايز تغيّره)`);
     return;
   }
   if (text.startsWith("/new") || text.startsWith("/reset")) {
@@ -710,7 +769,7 @@ async function handleMessage(env, msg) {
   const bareVoiceAsk = /^\s*(فويس|صوت|voice|رد صوتي|رد بالصوت|عايز فويس|ابعت فويس|قول بصوتك)\s*[؟!.،]*\s*$/i.test(text);
   const voiceAsk = asksForVoice(text);
   if (voiceAsk && access.plan !== "plus") {
-    await sendText(env, chatId, "الرد الصوتي متاح في باقة النسر+ بس. تكتب /subscribe وتشوف الباقات.");
+    await sendText(env, chatId, "الرد الصوتي في باقة النسر+ بس. قولي «عايز أشترك» وأنا أوريك الباقات.");
     if (bareVoiceAsk) return;
   }
   if (bareVoiceAsk && access.plan === "plus") {
