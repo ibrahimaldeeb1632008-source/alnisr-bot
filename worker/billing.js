@@ -181,7 +181,14 @@ export async function consume(env, chatId, kind = "text") {
   if (kind === "voice") {
     const gKey = `use:${cairoDay()}:__all__:voice`;
     const gNow = Number((await env.STATE.get(gKey)) || 0);
-    if (gNow >= c.voiceGlobalDaily) {
+    // جزء من الحصة محجوز لصاحب البوت: حدوده بتتقدم على أي حد تاني
+    const isOwner = String(env.OWNER_CHAT_ID || "") === String(chatId);
+    const reserve = Math.min(c.voiceGlobalDaily, Math.max(0, num(env.VOICE_OWNER_RESERVE, Math.ceil(c.voiceGlobalDaily / 2))));
+    const allowedForOthers = Math.max(0, c.voiceGlobalDaily - reserve);
+    if (!isOwner && gNow >= allowedForOthers) {
+      return { ok: false, used: now, limit: cap, plan: lim.plan, kind, reason: "global" };
+    }
+    if (isOwner && gNow >= c.voiceGlobalDaily) {
       return { ok: false, used: now, limit: cap, plan: lim.plan, kind, reason: "global" };
     }
     await env.STATE.put(gKey, String(gNow + 1), { expirationTtl: 90000 });
