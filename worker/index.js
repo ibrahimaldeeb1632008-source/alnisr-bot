@@ -301,11 +301,17 @@ async function geminiCall(env, parts, memory, prevId, maxOut = MAX_OUT, isOwner 
   };
   if (prevId) body.previous_interaction_id = prevId;
 
-  let res = await fetch(GEMINI_URL, {
-    method: "POST",
-    headers: { "content-type": "application/json", "x-goog-api-key": env.GEMINI_API_KEY },
-    body: JSON.stringify(body),
-  });
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), Number(env.MODEL_TIMEOUT_MS || 25000));
+  let res;
+  try {
+    res = await fetch(GEMINI_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-goog-api-key": env.GEMINI_API_KEY },
+      body: JSON.stringify(body),
+      signal: ctl.signal,
+    });
+  } finally { clearTimeout(timer); }
   if (!res.ok && prevId) {
     // سلسلة المحادثة القديمة انتهت (الخطة المجانية بتحتفظ بيها يوم واحد)
     delete body.previous_interaction_id;
@@ -325,6 +331,76 @@ async function geminiCall(env, parts, memory, prevId, maxOut = MAX_OUT, isOwner 
     }
   }
   return { text: text.trim(), id: data.id };
+}
+
+async function groqChat(env, parts, memory, maxOut = MAX_OUT, isOwner = true, model = "llama-3.3-70b-versatile") {
+  if (!env.GROQ_API_KEY) throw new Error("groq: no key");
+  const txt = parts.filter((p) => p.type === "text").map((p) => p.text).join("\n");
+  const hasMedia = parts.some((p) => p.type !== "text");
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), Number(env.MODEL_TIMEOUT_MS || 25000));
+  let res;
+  try {
+    res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${env.GROQ_API_KEY}` },
+      body: JSON.stringify({
+        model,
+        messages: [
+          { role: "system", content: systemPrompt(memory, isOwner) },
+          { role: "user", content: hasMedia ? `${txt}\n\n[المستخدم بعت مرفق مش قادر أشوفه هنا؛ قول له يبعته تاني لو مهم]` : txt },
+        ],
+        max_completion_tokens: Math.min(Number(maxOut) || MAX_OUT, 1024),
+      }),
+      signal: ctl.signal,
+    });
+  } finally { clearTimeout(timer); }
+  if (!res.ok) throw new Error(`groq ${res.status}: ${(await res.text()).slice(0, 160)}`);
+  const data = await res.json();
+  const text = (data?.choices?.[0]?.message?.content || "").trim();
+  if (!text) throw new Error("groq: empty");
+  return { text, id: null, model };
+}
+
+const RELIGIOUS_RE = /(دين|فتوى|حديث|سنة|قرآن|قران|آية|ايه في سورة|تفسير|حكم|حرام|حلال|صلاة|زكاة|صيام|حج|عمرة|مذهب|شيخ|صحابة|نبي|الرسول|الجن|الملائكة|قيامة|جنة|نار|دعاء)/;
+const HARD_RE = /(قارن|مقارنة|الفرق بين|ايهما|أيهما|ليه|لماذا|اشرح|فسر|حلل|تحليل|خطة|استراتيجية|رأيك|تنصحني|مشكلة|ازاي ابدأ|كيف أبدأ|احسب|حساب|معادلة|نسبة|احتمال|برمجة|كود)/;
+
+function routeModels(env, text) {
+  const fast = env.GEMINI_MODEL || "gemini-3.1-flash-lite";
+  const strong = env.GEMINI_MODEL_STRONG || "gemini-3.6-flash";
+  const fb = env.GEMINI_MODEL_FALLBACK || "gemini-3.8-flash";
+  const g1 = `groq:${env.GROQ_MODEL || "llama-3.3-70b-versatile"}`;
+  const g2 = `groq:${env.GROQ_MODEL_2 || "openai/gpt-oss-120b"}`;
+  const t = String(text || "");
+  const hard = t.length > 160 || RELIGIOUS_RE.test(t) || HARD_RE.test(t);
+  const order = hard ? [strong, fast, fb, g1, g2] : [fast, strong, fb, g1, g2];
+  return { order, hard, strong, fast };
+}
+
+async function answerWithChain(env, parts, memory, prevId, maxOut, isOwner, text, audioModel = null) {
+  const hasMedia = parts.some((p) => p.type !== "text");
+  const { order: base, hard } = routeModels(env, text);
+  // الرسايل الصوتية/الصور محتاجة موديل بيشوف ويسمع، فبيتقدم على غيره
+  const order = audioModel && hasMedia
+    ? [audioModel, ...base.filter((m) => !m.startsWith("groq:"))]
+    : base.filter((m) => !hasMedia || !m.startsWith("groq:"));
+  const errors = [];
+  for (const m of order) {
+    try {
+      const out = m.startsWith("groq:")
+        ? await groqChat(env, parts, memory, maxOut, isOwner, m.slice(5))
+        : await geminiCall(env, parts, memory, prevId, maxOut, isOwner, m);
+      if (out && out.text) {
+        if (CAPTURE) CAPTURE.push(`[موديل: ${m}${hard ? " (صعب)" : " (بسيط)"}${errors.length ? ` بعد ${errors.length} فشل: ${errors.join(" ; ")}` : ""}]`);
+        return { ...out, model: m, hard, tried: errors.length };
+      }
+    } catch (e) {
+      errors.push(`${m}: ${String(e).slice(0, 120)}`);
+    }
+  }
+  const err = new Error(errors.join(" | "));
+  err.allModelsFailed = true;
+  throw err;
 }
 
 // ---------------------------------------------------------------- media
@@ -670,13 +746,13 @@ async function handleMessage(env, msg) {
   let newId = state.iid;
   try {
     const hasAudio = parts.some((p) => p.type === "audio");
-    const out = await geminiCall(env, parts, memory.join("\n"), state.iid, access.maxOut,
-                                 chatId === owner,
+    const out = await answerWithChain(env, parts, memory.join("\n"), state.iid, access.maxOut,
+                                 chatId === owner, text,
                                  hasAudio ? (env.GEMINI_MODEL_AUDIO || "gemini-3.5-flash-lite") : null);
     reply = out.text;
     newId = out.id || state.iid;
   } catch (err) {
-    await sendText(env, chatId, `حصلت مشكلة عندي: ${String(err).slice(0, 120)}\nجرّب تاني بعد شوية.`);
+    await sendText(env, chatId, "معلش، الدماغ مش متاحة دلوقتي. جرّب تبعت تاني بعد دقيقة.");
     return;
   }
 
@@ -716,11 +792,17 @@ async function handleMessage(env, msg) {
 // ---------------------------------------------------------------- fetch
 
 export default {
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(billing.dailyCheck(env));
+  },
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
 
     if (url.pathname === "/healthz") {
       return json({ ok: true, model: env.GEMINI_MODEL || "gemini-3.1-flash-lite",
+                    model_strong: env.GEMINI_MODEL_STRONG || "gemini-3.6-flash",
+                    model_fallback: env.GEMINI_MODEL_FALLBACK || "gemini-3.8-flash",
+                    groq: [env.GROQ_MODEL || "qwen/qwen3.8-27b", env.GROQ_MODEL_2 || "openai/gpt-oss-120b"],
                     model_audio: env.GEMINI_MODEL_AUDIO || "gemini-3.5-flash-lite",
                     tts_model: env.TTS_MODEL || "gemini-3.8-flash-lite-tts",
                     voice: env.VOICE_ID || "charon",
@@ -751,6 +833,13 @@ export default {
       if (fakeSize && msg[kind]) msg[kind] = { ...msg[kind], file_size: fakeSize };
       const t0 = Date.now();
       const testEnv = { ...env, OWNER_CHAT_ID: "test-999" };
+      if (q.get("failfast")) testEnv.GEMINI_MODEL = "gemini-bogus-model-xyz";
+      if (q.get("failgemini")) {
+        testEnv.GEMINI_MODEL = "gemini-bogus-1";
+        testEnv.GEMINI_MODEL_STRONG = "gemini-bogus-2";
+        testEnv.GEMINI_MODEL_FALLBACK = "gemini-bogus-3";
+      }
+      if (q.get("failall")) { testEnv.GEMINI_MODEL = "gemini-bogus-model-xyz"; testEnv.GEMINI_MODEL_STRONG = "gemini-bogus-2"; testEnv.GEMINI_MODEL_FALLBACK = "gemini-bogus-3"; testEnv.GROQ_MODEL = "bogus/groq-1"; testEnv.GROQ_MODEL_2 = "bogus/groq-2"; }
       CAPTURE = [];
       try {
         await handleMessage(testEnv, msg);
@@ -778,6 +867,45 @@ export default {
         return json({ ok: true, ms: Date.now() - t0, reply: out.text });
       } catch (err) {
         return json({ ok: false, error: String(err).slice(0, 300) }, 500);
+      }
+    }
+
+    if (url.pathname === "/crontest") {
+      if (env.WEBHOOK_SECRET && request.headers.get("x-secret") !== env.WEBHOOK_SECRET) {
+        return json({ ok: false }, 403);
+      }
+      const q = url.searchParams;
+      const chat = q.get("chat") || "test-cron-1";
+      const days = Number(q.get("days") || 2);
+      if (q.get("seed")) {
+        await billing.grant(env, chat, days, "test");
+        const until = (await billing.sub(env, chat)).until;
+        return json({ ok: true, seeded: chat, until, daysLeft: billing.daysLeft(until),
+                      activation: billing.activationText(until, "النسر+ ٣٠ يوم"),
+                      reminder: billing.reminderText(until) });
+      }
+      CAPTURE = [];
+      const sent = await billing.dailyCheck(env);
+      const out = CAPTURE;
+      CAPTURE = null;
+      return json({ ok: true, sent });
+    }
+
+    if (url.pathname === "/aitest") {
+      if (env.WEBHOOK_SECRET && request.headers.get("x-secret") !== env.WEBHOOK_SECRET) {
+        return json({ ok: false }, 403);
+      }
+      if (!env.AI) return json({ ok: false, error: "no AI binding" }, 500);
+      const text = url.searchParams.get("text") || "أهلاً بيك يا إبراهيم، أنا النسر العظيم. اسألني أي حاجة وأنا أجاوبك.";
+      const model = url.searchParams.get("model") || "@cf/myshell-ai/melotts";
+      const t0 = Date.now();
+      try {
+        const out = await env.AI.run(model, { text, prompt: text, lang: url.searchParams.get("lang") || "ar", speaker: url.searchParams.get("speaker") || undefined });
+        const b64 = out?.audio ? (typeof out.audio === "string" ? out.audio : toB64(out.audio)) : "";
+        return json({ ok: !!b64, ms: Date.now() - t0, model, bytes: b64 ? Math.round((b64.length * 3) / 4) : 0,
+                      keys: Object.keys(out || {}), sample: b64.slice(0, 40) });
+      } catch (err) {
+        return json({ ok: false, ms: Date.now() - t0, model, error: String(err).slice(0, 300) }, 500);
       }
     }
 
