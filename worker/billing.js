@@ -60,9 +60,10 @@ export function cfg(env) {
     support: String(env.SUPPORT_CONTACT || "").trim(),
     days: num(env.SUB_DAYS, 30),
     plans: [
-      { id: "m1", label: "شهر", days: num(env.PLAN_30_DAYS, 30), egp: num(env.PLAN_30_PRICE, 100) },
-      { id: "q3", label: "٣ شهور", days: num(env.PLAN_90_DAYS, 90), egp: num(env.PLAN_90_PRICE, 270) },
-      { id: "y1", label: "سنة", days: num(env.PLAN_365_DAYS, 365), egp: num(env.PLAN_365_PRICE, 960) },
+      { id: "m1", label: "شهر", days: num(env.PLAN_30_DAYS, 30), egp: num(env.PLAN_30_PRICE, 150), was: num(env.PLAN_30_WAS, 200) },
+      { id: "q3", label: "٣ شهور", days: num(env.PLAN_90_DAYS, 90), egp: num(env.PLAN_90_PRICE, 350), was: num(env.PLAN_90_WAS, 450) },
+      { id: "h6", label: "٦ شهور", days: num(env.PLAN_180_DAYS, 180), egp: num(env.PLAN_180_PRICE, 690), was: num(env.PLAN_180_WAS, 980) },
+      { id: "y1", label: "سنة", days: num(env.PLAN_365_DAYS, 365), egp: num(env.PLAN_365_PRICE, 970), was: num(env.PLAN_365_WAS, 1140) },
     ],
   };
 }
@@ -246,7 +247,9 @@ const PAY = (c) => {
   const starsLine = c.starsEnabled
     ? `\n2) تليجرام ستارز — ${c.priceStars} ⭐ من جوّه تليجرام.`
     : "";
-  const plansLines = c.plans.map((p) => `• ${p.label} — ${p.egp} جنيه (${p.days} يوم)`).join("\n");
+  const plansLines = c.plans.map((p) => (p.was && p.was > p.egp
+    ? `• ${p.label} — ${p.egp} جنيه بدل ${p.was} (خصم ${p.was - p.egp} جنيه) — ${p.days} يوم`
+    : `• ${p.label} — ${p.egp} جنيه (${p.days} يوم)`)).join("\n");
   return `💳 *اشتراك النسر+*
 
 *الباقات:*
