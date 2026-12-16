@@ -62,6 +62,51 @@ async function sendText(env, chatId, text) {
   }
 }
 
+async function ttsMp3(env, text) {
+  const body = {
+    model: env.TTS_MODEL || "gemini-3.8-flash-lite-tts",
+    input: [{ type: "user_input", content: [{ type: "text", text: text.slice(0, 700) }] }],
+    response_format: { type: "audio", mime_type: "audio/mp3" },
+    generation_config: { speech_config: [{ voice: env.VOICE_ID || "ar-eg-advisor-6" }] },
+  };
+  const res = await fetch(GEMINI_URL, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-goog-api-key": env.GEMINI_API_KEY },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) throw new Error(`tts ${res.status}: ${(await res.text()).slice(0, 150)}`);
+  const data = await res.json();
+  let b64 = data?.output_audio?.data;
+  if (!b64) {
+    for (const step of data.steps || []) {
+      for (const c of step.content || []) {
+        if (c.type === "audio" && c.data) { b64 = c.data; break; }
+      }
+      if (b64) break;
+    }
+  }
+  if (!b64) throw new Error("tts: no audio");
+  return b64;
+}
+
+async function sendVoice(env, chatId, b64) {
+  const bin = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+  const form = new FormData();
+  form.append("chat_id", String(chatId));
+  form.append("voice", new Blob([bin], { type: "audio/mpeg" }), "reply.mp3");
+  const res = await fetch(`${TG_API(env)}/sendVoice`, { method: "POST", body: form });
+  const out = await res.json().catch(() => ({ ok: false }));
+  if (out.ok) return true;
+  // لو تليجرام رفض الفويس، نبعته كملف صوتي عادي
+  const form2 = new FormData();
+  form2.append("chat_id", String(chatId));
+  form2.append("audio", new Blob([bin], { type: "audio/mpeg" }), "reply.mp3");
+  form2.append("title", "النسر العظيم");
+  const res2 = await fetch(`${TG_API(env)}/sendAudio`, { method: "POST", body: form2 });
+  const out2 = await res2.json().catch(() => ({ ok: false }));
+  return out2.ok;
+}
+
 // ---------------------------------------------------------------- persona
 
 function systemPrompt(memory) {
@@ -209,7 +254,7 @@ async function buildParts(env, msg) {
 
 // ---------------------------------------------------------------- handler
 
-const HELP = "أنا النسر العظيم، مساعدك الشخصي هنا.\nابعتلي أي حاجة: كلام، صورة، أو فويس وأنا أرد عليك.\n\n/new — نبدأ كلام من الأول\n/help — الرسالة دي";
+const HELP = "أنا النسر العظيم، مساعدك الشخصي هنا.\nابعتلي أي حاجة: كلام، صورة، أو فويس وأنا أرد عليك.\n\n/new — نبدأ كلام من الأول\n/voice — الفويس: على كل رسالة / على الفويس بس / مقفول\n/help — الرسالة دي";
 
 async function handleMessage(env, msg) {
   const chatId = String(msg?.chat?.id || "");
@@ -240,6 +285,20 @@ async function handleMessage(env, msg) {
     return;
   }
   if (text.startsWith("/help")) { await sendText(env, chatId, HELP); return; }
+  if (text.startsWith("/voice")) {
+    const arg = (text.split(/\s+/)[1] || "").toLowerCase();
+    const cur = (await kv.get(`voice:${chatId}`)) || env.VOICE_REPLY || "voice";
+    let next = cur === "always" ? "voice" : cur === "voice" ? "off" : "always";
+    if (["on", "always", "دايما", "دايماً"].includes(arg)) next = "always";
+    if (["off", "close", "قفل"].includes(arg)) next = "off";
+    if (["voice", "auto"].includes(arg)) next = "voice";
+    await kv.put(`voice:${chatId}`, next);
+    const label = next === "always" ? "هرد بفويس على كل رسالة"
+      : next === "voice" ? "هرد بفويس لما تبعتلي فويس، ونص لما تكتب"
+      : "الفويس مقفول، هرد نص بس";
+    await sendText(env, chatId, `${label}\n(/voice تغيّر الوضع)`);
+    return;
+  }
   if (text.startsWith("/new") || text.startsWith("/reset")) {
     await kv.delete(`chat:${chatId}`);
     await sendText(env, chatId, "تمام، بدأنا صفحة جديدة.");
@@ -270,7 +329,20 @@ async function handleMessage(env, msg) {
     await kv.put("memory", JSON.stringify(memory.slice(-60)));
   }
 
-  await sendText(env, chatId, finalText);
+  const voiceMode = (await kv.get(`voice:${chatId}`)) || env.VOICE_REPLY || "voice";
+  const wantsVoice = voiceMode === "always"
+    || (voiceMode === "voice" && (msg.voice || msg.audio || msg.video_note));
+  if (wantsVoice) {
+    try {
+      const b64 = await ttsMp3(env, finalText);
+      const ok = await sendVoice(env, chatId, b64);
+      if (!ok) await sendText(env, chatId, finalText);
+    } catch (err) {
+      await sendText(env, chatId, finalText);
+    }
+  } else {
+    await sendText(env, chatId, finalText);
+  }
 
   const turns = (state.turns || []).concat([[ "إبراهيم", note.slice(0, 500) ], [ "النسر العظيم", finalText.slice(0, 500) ]]);
   await kv.put(`chat:${chatId}`, JSON.stringify({ iid: newId, turns: turns.slice(-MAX_TURNS * 2) }));
@@ -302,6 +374,20 @@ export default {
         return json({ ok: true, ms: Date.now() - t0, reply: out.text });
       } catch (err) {
         return json({ ok: false, error: String(err).slice(0, 300) }, 500);
+      }
+    }
+
+    if (url.pathname === "/voicetest") {
+      if (env.WEBHOOK_SECRET && request.headers.get("x-secret") !== env.WEBHOOK_SECRET) {
+        return json({ ok: false }, 403);
+      }
+      const t0 = Date.now();
+      try {
+        const b64 = await ttsMp3(env, url.searchParams.get("text") || "أهلاً يا إبراهيم، أنا النسر العظيم.");
+        return json({ ok: true, ms: Date.now() - t0, bytes: Math.floor((b64.length * 3) / 4),
+                      model: env.TTS_MODEL || "gemini-3.8-flash-lite-tts", voice: env.VOICE_ID || "ar-eg-assistant-3" });
+      } catch (err) {
+        return json({ ok: false, ms: Date.now() - t0, error: String(err).slice(0, 300) }, 500);
       }
     }
 
