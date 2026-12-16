@@ -122,147 +122,22 @@ function toB64(buf) {
   return btoa(bin);
 }
 
-async function ttsGroq(env, text) {
-  if (!env.GROQ_API_KEY) throw new Error("groq: no key");
-  const res = await fetch("https://api.groq.com/openai/v1/audio/speech", {
-    method: "POST",
-    headers: { "content-type": "application/json", authorization: `Bearer ${env.GROQ_API_KEY}` },
-    body: JSON.stringify({
-      model: env.GROQ_TTS_MODEL || "canopylabs/orpheus-arabic-saudi",
-      voice: env.GROQ_TTS_VOICE || "troy",
-      input: text.slice(0, 400),
-      response_format: "wav",
-    }),
-  });
-  if (!res.ok) throw new Error(`groq ${res.status}: ${(await res.text()).slice(0, 150)}`);
-  return { b64: toB64(await res.arrayBuffer()), mime: "audio/wav", name: "reply.wav" };
-}
 
 async function sha256hex(str) {
   const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(str));
   return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("").toUpperCase();
 }
 
-// صوت مايكروسوفت المصري (endpoint إيدج، من غير مفتاح)
-async function ttsMicrosoft(env, text) {
-  const TOKEN = "6A5AA1D4EAFF4E9FB37E23D68491D6F4";
-  const VER = "2-143.0.3650.75";
-  const voice = env.MS_VOICE || "ar-EG-ShakirNeural";
-  let ticks = Math.floor(Date.now() / 1000) + 11644473600;
-  ticks = Math.floor(ticks / 300) * 300 * 1e7;
-  const gec = await sha256hex(`${ticks}${TOKEN}`);
-  const connId = crypto.randomUUID().replace(/-/g, "");
-  const url = `https://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1?TrustedClientToken=${TOKEN}&Sec-MS-GEC=${gec}&Sec-MS-GEC-Version=${VER}&ConnectionId=${connId}`;
-  const muid = crypto.randomUUID().replace(/-/g, "").toUpperCase();
-  const res = await fetch(url, {
-    headers: {
-      Upgrade: "websocket",
-      Connection: "Upgrade",
-      "Sec-WebSocket-Version": "13",
-      "Sec-WebSocket-Key": btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(16)))),
-      "Sec-CH-UA": '"Not;A Brand";v="99", "Microsoft Edge";v="143", "Chromium";v="143"',
-      "Sec-CH-UA-Mobile": "?0",
-      "Sec-CH-UA-Platform": '"Windows"',
-      "Accept-Encoding": "gzip, deflate, br",
-      Pragma: "no-cache",
-      Origin: "chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold",
-      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36 Edg/143.0.0.0",
-      Cookie: `muid=${muid};`,
-      "Accept-Language": "ar-EG,ar;q=0.9",
-    },
-  });
-  const ws = res.webSocket;
-  if (!ws) throw new Error(`ms: no websocket (${res.status})`);
-  ws.accept();
-  const chunks = [];
-  await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error("ms: timeout")), 20000);
-    const ts = new Date().toISOString();
-    ws.addEventListener("open", () => {
-      ws.send(`X-Timestamp:${ts}\r\nContent-Type:application/json; charset=utf-8\r\nPath:speech.config\r\n\r\n{"context":{"synthesis":{"audio":{"metadataoptions":{"sentenceBoundaryEnabled":"false","wordBoundaryEnabled":"false"},"outputFormat":"audio-24khz-48kbitrate-mono-mp3"}}}}`);
-      const ssml = `<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='ar-EG'><voice name='${voice}'><prosody pitch='+0Hz' rate='+0%' volume='+0%'>${text.slice(0, 700)}</prosody></voice></speak>`;
-      ws.send(`X-RequestId:${connId}\r\nContent-Type:application/ssml+xml\r\nX-Timestamp:${ts}Z\r\nPath:ssml\r\n\r\n${ssml}`);
-    });
-    ws.addEventListener("message", (ev) => {
-      if (typeof ev.data === "string") {
-        if (ev.data.includes("Path:turn.end")) { clearTimeout(timer); resolve(); }
-        return;
-      }
-      const buf = new Uint8Array(ev.data);
-      const head = new TextDecoder().decode(buf.slice(0, 200));
-      if (!head.includes("Path:audio")) return;
-      const end = head.indexOf("\r\n\r\n");
-      if (end >= 0) chunks.push(buf.slice(end + 4));
-    });
-    ws.addEventListener("error", () => { clearTimeout(timer); reject(new Error("ms: ws error")); });
-    ws.addEventListener("close", () => { clearTimeout(timer); resolve(); });
-  });
-  if (!chunks.length) throw new Error("ms: no audio");
-  const total = chunks.reduce((n, c) => n + c.length, 0);
-  const out = new Uint8Array(total);
-  let off = 0;
-  for (const c of chunks) { out.set(c, off); off += c.length; }
-  return { b64: toB64(out.buffer), mime: "audio/mpeg", name: "reply.mp3" };
-}
-
-const DEEN_RE = /(قال\s+تعالى|قال\s+الله|القرآن|قرآن|سورة|آية|اية|تفسير|حديث|قال\s+النبي|قال\s+رسول|صلى\s+الله\s+عليه|ﷺ|رواه|البخاري|مسلم|الترمذي|أبو\s+داود|سنة\s+نبوية|ذكر|أذكار|دعاء|استغفار|تسبيح|حدود\s+الله|حرام|حلال|فتوى|مذهب|فقه|عقيدة|توحيد)/;
-
-function ttsNormalize(text) {
-  return String(text)
-    .replace(/\uFDFA/g, " صلى الله عليه وسلم ")
-    .replace(/\uFDFB/g, " جل جلاله ")
-    .replace(/\uFDFD/g, " بسم الله الرحمن الرحيم ")
-    .replace(/\u0610-\u061A/g, "")
-    .replace(/\u0640/g, "")
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
-async function ttsHakim(env, text) {
-  if (!env.HAKIM_API_KEY) throw new Error("hakim: no key");
-  const deen = DEEN_RE.test(text);
-  const voice = deen
-    ? (env.HAKIM_VOICE_FASEEH || "cmok1nvqa000f10ar8rpvncj4")          // خالد الفصيح
-    : (env.HAKIM_VOICE_CLONE || env.HAKIM_VOICE_EGYPT || "cmxpxpm7z05n3d54u6pus8bj0"); // صوت إبراهيم المستنسخ
-  const res = await fetch("https://api.tryhakim.ai/v1/audio/speech", {
-    method: "POST",
-    headers: { "content-type": "application/json", authorization: `Bearer ${env.HAKIM_API_KEY}` },
-    body: JSON.stringify({ model: env.HAKIM_MODEL || "hakim-fast-v1", voice, input: ttsNormalize(text).slice(0, 700) }),
-  });
-  if (!res.ok) throw new Error(`hakim ${res.status}: ${(await res.text()).slice(0, 150)}`);
-  const label = deen ? "khalid" : (voice === (env.HAKIM_VOICE_CLONE || "cmxpxpm7z05n3d54u6pus8bj0") ? "clone-ibrahim" : "yusuf");
-  return { b64: toB64(await res.arrayBuffer()), mime: "audio/mpeg", name: "reply.mp3", voice: label };
-}
-
-async function ttsEasyVoice(env, text) {
-  if (!env.EASYVOICE_API_KEY) throw new Error("easyvoice: no key");
-  const base = (env.EASYVOICE_BASE || "https://easyvoice.ae/api/v1").replace(/\/$/, "");
-  const res = await fetch(`${base}/audio/speech`, {
-    method: "POST",
-    headers: { "content-type": "application/json", authorization: `Bearer ${env.EASYVOICE_API_KEY}` },
-    body: JSON.stringify({
-      model: env.EASYVOICE_MODEL || "kokoro",
-      voice: env.EASYVOICE_VOICE || "nova",
-      input: text.slice(0, 400),
-      response_format: "mp3",
-    }),
-  });
-  if (!res.ok) throw new Error(`easyvoice ${res.status}: ${(await res.text()).slice(0, 150)}`);
-  return { b64: toB64(await res.arrayBuffer()), mime: "audio/mpeg", name: "reply.mp3" };
-}
-
-// جوجل الأول، وبعدين Groq، وبعدين EasyVoice، وبعدهم نص
-async function synthesize(env, text, ownerOnly = false) {
-  // صاحب البوت: Charon من جوجل وبس. أي حد تاني: حكيم (صوت إبراهيم المستنسخ / خالد للدين).
-  if (ownerOnly) {
-    try { return { b64: await ttsMp3(env, text, "charon"), mime: "audio/mpeg", name: "reply.mp3", voice: "charon" }; }
-    catch (e) {
-      const err = new Error(String(e));
-      err.allQuota = /429|quota|rate limit|exceeded/i.test(String(e));
-      throw err;
-    }
+// الصوت كله من جوجل (Charon) للجميع. مفيش أي مزود تاني. لو الحصة خلصت → نص.
+async function synthesize(env, text) {
+  try {
+    const b64 = await ttsMp3(env, text, "charon");
+    return { b64, mime: "audio/mpeg", name: "reply.mp3", voice: "charon" };
+  } catch (e) {
+    const err = new Error(String(e));
+    err.allQuota = /429|quota|rate limit|exceeded/i.test(String(e));
+    throw err;
   }
-  return await ttsHakim(env, text);
 }
 
 async function sendVoice(env, chatId, b64, mime = "audio/mpeg", name = "reply.mp3") {
@@ -748,7 +623,7 @@ async function handleMessage(env, msg) {
         ? "أنا معاك يا إبراهيم، قول اللي عندك وأنا هرد عليك بصوت."
         : "أنا معاك، قول اللي عندك وأنا هرد عليك بصوت.";
       try {
-        const a = await synthesize(env, line, chatId === owner);
+        const a = await synthesize(env, line);
         await sendText(env, chatId, line);
         await sendVoice(env, chatId, a.b64, a.mime, a.name);
       } catch (e) {
@@ -797,7 +672,7 @@ async function handleMessage(env, msg) {
   if (wantsVoice) {
     // النص يطلع على طول، والصوت بيتجهز في نفس الوقت
     let ttsErr = null;
-    const ttsPromise = synthesize(env, finalText, chatId === owner).catch((e) => { ttsErr = e; return null; });
+    const ttsPromise = synthesize(env, finalText).catch((e) => { ttsErr = e; return null; });
     await sendText(env, chatId, finalText);
     const audio = await ttsPromise;
     if (audio) {
@@ -907,7 +782,7 @@ export default {
       const text = url.searchParams.get("text") || "أهلاً بيك يا إبراهيم.";
       const t0 = Date.now();
       try {
-        const a = await synthesize(env, text, url.searchParams.get("owner") === "1");
+        const a = await synthesize(env, text);
         return json({ ok: true, ms: Date.now() - t0, voice: a.voice || "charon", mime: a.mime,
                       bytes: Math.round((a.b64.length * 3) / 4), b64: a.b64 });
       } catch (err) {
@@ -936,36 +811,7 @@ export default {
       return json({ ok: true, sent });
     }
 
-    if (url.pathname === "/aitest") {
-      if (env.WEBHOOK_SECRET && request.headers.get("x-secret") !== env.WEBHOOK_SECRET) {
-        return json({ ok: false }, 403);
-      }
-      if (!env.AI) return json({ ok: false, error: "no AI binding" }, 500);
-      const text = url.searchParams.get("text") || "أهلاً بيك يا إبراهيم، أنا النسر العظيم. اسألني أي حاجة وأنا أجاوبك.";
-      const model = url.searchParams.get("model") || "@cf/myshell-ai/melotts";
-      const t0 = Date.now();
-      try {
-        const out = await env.AI.run(model, { text, prompt: text, lang: url.searchParams.get("lang") || "ar", speaker: url.searchParams.get("speaker") || undefined });
-        const b64 = out?.audio ? (typeof out.audio === "string" ? out.audio : toB64(out.audio)) : "";
-        return json({ ok: !!b64, ms: Date.now() - t0, model, bytes: b64 ? Math.round((b64.length * 3) / 4) : 0,
-                      keys: Object.keys(out || {}), sample: b64.slice(0, 40) });
-      } catch (err) {
-        return json({ ok: false, ms: Date.now() - t0, model, error: String(err).slice(0, 300) }, 500);
-      }
-    }
 
-    if (url.pathname === "/mstest") {
-      if (env.WEBHOOK_SECRET && request.headers.get("x-secret") !== env.WEBHOOK_SECRET) {
-        return json({ ok: false }, 403);
-      }
-      const t0 = Date.now();
-      try {
-        const a = await ttsMicrosoft(env, url.searchParams.get("text") || "أهلاً بيك يا إبراهيم، أنا النسر العظيم.");
-        return json({ ok: true, ms: Date.now() - t0, bytes: Math.round((a.b64.length * 3) / 4), voice: env.MS_VOICE || "ar-EG-ShakirNeural" });
-      } catch (err) {
-        return json({ ok: false, ms: Date.now() - t0, error: String(err).slice(0, 300) }, 500);
-      }
-    }
 
     if (url.pathname === "/voicetest") {
       if (env.WEBHOOK_SECRET && request.headers.get("x-secret") !== env.WEBHOOK_SECRET) {
