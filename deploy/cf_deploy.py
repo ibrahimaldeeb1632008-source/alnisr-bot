@@ -91,7 +91,7 @@ def main() -> int:
                 binding("GEMINI_MODEL", "gemini-3.1-flash-lite"),
                 binding("GEMINI_MODEL_STRONG", "gemini-3.6-flash"),
                 binding("GEMINI_MODEL_FALLBACK", "gemini-3.8-flash"),
-                binding("MODEL_TIMEOUT_MS", "25000"),
+                binding("MODEL_TIMEOUT_MS", "12000"),
                 binding("GROQ_MODEL", "qwen/qwen3.8-27b"),
                 binding("GROQ_MODEL_2", "openai/gpt-oss-120b"),
                 {"type": "secret_text", "name": "GROQ_API_KEY", "text": os.environ.get("GROQ_API_KEY", "")},
