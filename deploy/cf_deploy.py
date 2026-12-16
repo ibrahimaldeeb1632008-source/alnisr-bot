@@ -79,14 +79,22 @@ def main() -> int:
         metadata = {
             "main_module": "index.js",
             "compatibility_date": "2026-12-01",
+            "triggers": {"crons": ["0 7 * * *"]},
             "bindings": [
                 {"type": "kv_namespace", "name": "STATE", "namespace_id": ns_id},
+                {"type": "ai", "name": "AI"},
                 binding("TELEGRAM_BOT_TOKEN", "", secret=True),
                 binding("GEMINI_API_KEY", "", secret=True),
                 binding("WEBHOOK_SECRET", "", secret=True),
                 # شخصية البوت والصوت
                 binding("OWNER_CHAT_ID", ""),
                 binding("GEMINI_MODEL", "gemini-3.1-flash-lite"),
+                binding("GEMINI_MODEL_STRONG", "gemini-3.6-flash"),
+                binding("GEMINI_MODEL_FALLBACK", "gemini-3.8-flash"),
+                binding("MODEL_TIMEOUT_MS", "25000"),
+                binding("GROQ_MODEL", "qwen/qwen3.8-27b"),
+                binding("GROQ_MODEL_2", "openai/gpt-oss-120b"),
+                {"type": "secret_text", "name": "GROQ_API_KEY", "text": os.environ.get("GROQ_API_KEY", "")},
                 binding("GEMINI_MODEL_AUDIO", "gemini-3.5-flash-lite"),
                 binding("VOICE_REPLY", "voice"),
                 binding("VOICE_ID", "charon"),
@@ -124,6 +132,13 @@ def main() -> int:
         print("upload:", up.status_code, body.get("success"), json.dumps(body.get("errors", []))[:300])
         if not body.get("success"):
             return 1
+
+    # cron: تذكيرات الاشتراك كل يوم ٧ الصبح UTC (١٠ القاهرة)
+    with httpx.Client(base_url=API, headers=cf_headers(), timeout=60) as c:
+        accs = c.get("/accounts").json()
+        acct = accs["result"][0]["id"]
+        sch = c.put(f"/accounts/{acct}/workers/scripts/{SCRIPT}/schedules", json=[{"cron": "0 7 * * *"}])
+        print("schedules:", sch.status_code, json.dumps(sch.json().get("result", {}))[:200])
 
     if "--set-webhook" in sys.argv:
         token = os.environ["TELEGRAM_BOT_TOKEN"]
