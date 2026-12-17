@@ -1172,6 +1172,8 @@ const CONTENT_RE = /(سكريبت|عنوان|عناوين|وصف|هاشتاج|س
 const RELIGIOUS_RE = /(دين|فتوى|حديث|سنة|قرآن|قران|آية|ايه في سورة|تفسير|حكم|حرام|حلال|صلاة|زكاة|صيام|حج|عمرة|مذهب|شيخ|صحابة|نبي|الرسول|الجن|الملائكة|قيامة|جنة|نار|دعاء)/;
 const HARD_RE = /(قارن|مقارنة|الفرق بين|ايهما|أيهما|لماذا|حلل|تحليل|خطة|استراتيجية|احسب|معادلة|احتمال|استنتج|ناقش|اشرح بالتفصيل)/;
 
+const FACT_RE = /(مين\s|من\s+هو|من\s+هي|إمتى|امتى|في\s*أي\s*سنة|سنة\s*كم|كام\s*سنة|فين\s|أين\s|تاريخ\s|عاصمة|متى\s|كم\s*عدد|عدد\s*ال|مين\s*اللي)/;
+
 const MODEL_LABELS = { auto: "تلقائي (حسب السؤال)", fast: "سريع", strong: "أقوى" };
 
 function MODEL_OPTIONS(env) {
@@ -1184,21 +1186,23 @@ function MODEL_OPTIONS(env) {
   ];
 }
 
-function routeModels(env, text, pref = "auto") {
+function routeModels(env, text, pref = "auto", history = "") {
   const fast = env.GEMINI_MODEL || "gemini-3.1-flash-lite";
   const strong = env.GEMINI_MODEL_STRONG || "gemini-3.6-flash";
   const fb = env.GEMINI_MODEL_FALLBACK || "gemini-3.8-flash";
   const g1 = `groq:${env.GROQ_MODEL || "llama-3.3-70b-versatile"}`;
   const g2 = `groq:${env.GROQ_MODEL_2 || "openai/gpt-oss-120b"}`;
   const t = String(text || "");
+  const followUp = !!String(history || "").trim();
   const hard = t.length > 220 || RELIGIOUS_RE.test(t) || HARD_RE.test(t);
   const opts = MODEL_OPTIONS(env);
   const picked = opts.find((o) => o.key === pref);
   const rest = opts.map((o) => o.model).filter((m) => !picked || m !== picked.model);
   let order;
   if (picked) order = [picked.model, ...rest];
-  else if (RELIGIOUS_RE.test(t)) order = [strong, fast, fb];
+  else if (RELIGIOUS_RE.test(t)) order = [fast, strong, fb];
   else if (CONTENT_RE.test(t)) order = [fast, strong, fb, g2];   // كتابة إبداعية: جوجل عربيته أنضف   // الدين: جوجل بس، مفيش بدائل بتلخبط النص
+  else if (followUp) order = [fast, fb, strong, g2, g1];
   else order = hard ? [strong, fb, fast, g2, g1] : [g2, fast, strong, fb, g1];
   return { order, hard, strong, fast, pref };
 }
@@ -1207,7 +1211,7 @@ let GROQ_DOWN_UNTIL = 0;   // قاطع دائرة: لو جرو رجّع 429 من
 
 async function answerWithChain(env, parts, memory, prevId, maxOut, isOwner, text, audioModel = null, pref = "auto", history = "", style = "", onPartial = null) {
   const hasMedia = parts.some((p) => p.type !== "text");
-  const { order: base, hard } = routeModels(env, text, pref);
+  const { order: base, hard, strong } = routeModels(env, text, pref, history);
   // الرسايل الصوتية/الصور محتاجة موديل بيشوف ويسمع، فبيتقدم على غيره
   const order = audioModel && hasMedia
     ? [audioModel, ...base.filter((m) => !m.startsWith("groq:"))]
@@ -1218,7 +1222,8 @@ async function answerWithChain(env, parts, memory, prevId, maxOut, isOwner, text
   const textOnly = !parts.some((p) => p.type !== "text");
   const groqModel = (env.GROQ_MODEL_2 || "openai/gpt-oss-120b");
   const gemModel = env.GEMINI_MODEL || "gemini-3.1-flash-lite";
-  const canRace = textOnly && pref === "auto" && !audioModel && !RELIGIOUS_RE.test(text) && !CONTENT_RE.test(text);
+  const canRace = textOnly && pref === "auto" && !audioModel && !RELIGIOUS_RE.test(text) && !CONTENT_RE.test(text)
+    && !String(history || "").trim();
   if (canRace) {
     const tmo = Number(env.MODEL_TIMEOUT_MS || 12000);
     const racers = [];
@@ -2199,6 +2204,61 @@ export default {
       }
       await docPatch(env, `eg:${name}:meta`, { n, m: "image/jpeg", bytes: Math.round((b64.length * 3) / 4), at: Date.now() });
       return json({ ok: true, name, chunks: n, bytes: Math.round((b64.length * 3) / 4) });
+    }
+
+    if (url.pathname === "/t2") {
+      if (!env.TEST_SECRET || request.headers.get("x-secret") !== env.TEST_SECRET) {
+        return json({ ok: false }, 403);
+      }
+      const q = url.searchParams;
+      const text = q.get("text") || "";
+      const b64in = q.get("b64") || "";
+      const mime = q.get("mime") || "";
+      const kind = q.get("kind") || "document";
+      const msg = {
+        message_id: Math.floor(Math.random() * 1e9),
+        chat: { id: q.get("chat") || "test-999" },
+        text: b64in ? "" : text,
+        caption: b64in ? text : "",
+      };
+      if (b64in && kind === "photo") msg.photo = [{ file_id: "TEST", width: 1024, height: 1024, mime_type: mime, __b64: b64in }];
+      else if (b64in) msg[kind] = { file_id: "TEST", file_size: Math.round((b64in.length * 3) / 4), mime_type: mime, __b64: b64in };
+      const fakeSize = Number(q.get("size") || 0);
+      if (fakeSize && msg[kind]) msg[kind] = { ...msg[kind], file_size: fakeSize };
+      const t0 = Date.now();
+      const testChat = q.get("chat") || "test-999";
+      const testEnv = { ...env, OWNER_CHAT_ID: testChat };
+      if (q.get("failfast")) testEnv.GEMINI_MODEL = "gemini-bogus-model-xyz";
+      if (q.get("awaiting")) {
+        await sput(env, `awaiting:${testChat}`, JSON.stringify({ plan: q.get("awaiting"), at: Date.now() }));
+      }
+      if (q.get("free")) { testEnv.OWNER_CHAT_ID = "someone-else"; }
+      if (q.get("nogroq") !== "0") testEnv.GROQ_API_KEY = "";   // الاختبارات مش تستهلك حصة جرو
+      if (q.get("plus")) {
+        await billing.grant(env, testChat, 30, "test");
+        testEnv.OWNER_CHAT_ID = "someone-else";
+      }
+      if (q.get("failgemini")) {
+        testEnv.GEMINI_MODEL = "gemini-bogus-1";
+        testEnv.GEMINI_MODEL_STRONG = "gemini-bogus-2";
+        testEnv.GEMINI_MODEL_FALLBACK = "gemini-bogus-3";
+      }
+      if (q.get("failall")) { testEnv.GEMINI_MODEL = "gemini-bogus-model-xyz"; testEnv.GEMINI_MODEL_STRONG = "gemini-bogus-2"; testEnv.GEMINI_MODEL_FALLBACK = "gemini-bogus-3"; testEnv.GROQ_MODEL = "bogus/groq-1"; testEnv.GROQ_MODEL_2 = "bogus/groq-2"; }
+      CAPTURE = [];
+      globalThis.__CAPTURE = CAPTURE;
+      globalThis.__TG_CAPTURE = [];
+      try {
+        await handleMessage(testEnv, msg);
+        const out = CAPTURE;
+        CAPTURE = null;
+        globalThis.__CAPTURE = null;
+        const calls = globalThis.__TG_CAPTURE || [];
+        globalThis.__TG_CAPTURE = null;
+        return json({ ok: true, ms: Date.now() - t0, mapped: mapBareCommand(text), sent: out, calls });
+      } catch (err) {
+        CAPTURE = null;
+        return json({ ok: false, ms: Date.now() - t0, error: String(err).slice(0, 300) }, 500);
+      }
     }
 
     if (url.pathname === "/testmsg") {
