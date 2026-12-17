@@ -1,7 +1,15 @@
 // ميزات إضافية: تذكيرات، ملاحظات، مواقيت الصلاة، زكاة، آية يومية، «كمّل»
 // كل الدوال هنا بتستخدم KV المخزن في env.STATE
 
-async function sput(env, k, v, o) { try { await env.STATE.put(k, v, o); } catch (e) {} }
+async function sput(env, k, v, o) {
+  // الأول الـDurable Object (KV عليه حصة كتابة ١٠٠٠/يوم)، وبعدين KV كنسخة احتياطية
+  try { const r = await docStore(env, k, () => v); if (r && r.ok) return; } catch (e) {}
+  try { await env.STATE.put(k, v, o); } catch (e) {}
+}
+async function sgetF(env, k) {
+  try { const r = await docStore(env, k, () => undefined); if (r && r.ok && r.val !== null && r.val !== undefined) return r.val; } catch (e) {}
+  try { return await env.STATE.get(k); } catch (e) { return null; }
+}
 
 // تخزين الميزات (تذكيرات/ملاحظات/أذكار/عادات) في Durable Object — مش KV
 let DOCH = null;
@@ -1079,7 +1087,7 @@ export async function runCron(env, kind) {
   }
   if (kind === "daily") {
     const stampKey = `dailysent:${cairoDayStr()}`;
-    if (await env.STATE.get(stampKey)) return out;
+    if (await sgetF(env, stampKey)) return out;
     await sput(env, stampKey, "1", { expirationTtl: 172800 });
     let cursor;
     do {
@@ -1193,7 +1201,7 @@ export async function runTicks(env) {
   if (h === 8) { try { await runCron(env, "daily"); } catch (e) {} }
   if (h === 7) {
     const stampKey = `subsent:${cairoDayStr(now)}`;
-    if (!(await env.STATE.get(stampKey))) {
+    if (!(await sgetF(env, stampKey))) {
       await sput(env, stampKey, "1", { expirationTtl: 172800 });
       try { const billing = await import("./billing.js"); await billing.default.dailyCheck(env); } catch (e) {}
 

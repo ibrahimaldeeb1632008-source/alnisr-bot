@@ -10,7 +10,22 @@ billing.setDocHelpers(docGet, docPatch);
 features.setDocHelpers(docGet, docPatch);
 export { Ticker, UserDoc } from "./features.js";
 
-async function sput(env, k, v, o) { try { await env.STATE.put(k, v, o); } catch (e) {} }
+async function sput(env, k, v, o) {
+  // الحالة بتتحفظ في الـDurable Object الأول (KV عليه حصة كتابة ١٠٠٠ في اليوم)
+  try { await docPatch(env, "kv:" + k, { v: String(v), at: Date.now() }); } catch (e) {}
+  try { await env.STATE.put(k, v, o); } catch (e) {}
+}
+async function sget(env, k, type) {
+  let val = null;
+  try { val = await env.STATE.get(k, type); } catch (e) {}
+  if (val === null || val === undefined) {
+    try {
+      const d = await docGet(env, "kv:" + k);
+      if (d && typeof d.v === "string") val = type === "json" ? JSON.parse(d.v) : d.v;
+    } catch (e) {}
+  }
+  return val === undefined ? null : val;
+}
 
 const TG_API = (env) => `https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}`;
 const GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/interactions";
@@ -86,7 +101,7 @@ function waConfigured(env) {
 // نافذة الخدمة ٢٤ ساعة: ممنوع نبعت رسالة حرة برّه النافذة
 async function waWindowOpen(env, phone) {
   try {
-    const at = Number(await env.STATE.get(`wa:last:${phone}`)) || 0;
+    const at = Number(await sget(env, `wa:last:${phone}`)) || 0;
     return at && Date.now() - at < 24 * 3600 * 1000;
   } catch (e) { return true; }
 }
@@ -469,14 +484,14 @@ async function checkHadiths(env, text, chatId) {
   if (used.length) {
     const k = `hadithlog:${features.cairoDayStr()}`;
     try {
-      const prev = (await env.STATE.get(k, "json")) || [];
+      const prev = (await sget(env, k, "json")) || [];
       await sput(env, k, JSON.stringify(prev.concat(used).slice(-200)), { expirationTtl: 172800 });
     } catch (e) {}
   }
   if (changed) {
     try {
       const k2 = `hadithreject:${features.cairoDayStr()}`;
-      await sput(env, k2, String(Number(await env.STATE.get(k2) || 0) + changed), { expirationTtl: 172800 });
+      await sput(env, k2, String(Number(await sget(env, k2) || 0) + changed), { expirationTtl: 172800 });
     } catch (e) {}
     out = out.replace(/\n{3,}/g, "\n\n").trim();
     if (out.length < 40) out = "مش هقدر أستشهد بحديث من غير مرجع موثوق. اسألني عن الآيات أو الأحكام وأنا أجاوبك من المصادر المتاحة.";
@@ -616,7 +631,7 @@ async function suggestButtons(env, chatId, replyText) {
     if (clean.length < 3) return null;
     // التخزين هنا مش أساسي: لو KV وقع، الأزرار تطلع برضه
     try {
-      const last = await env.STATE.get(`suglast:${chatId}`, "json");
+      const last = await sget(env, `suglast:${chatId}`, "json");
       if (last && JSON.stringify(last) === JSON.stringify(clean)) return clean;
       await sput(env, `suglast:${chatId}`, JSON.stringify(clean), { expirationTtl: 3600 });
       await sput(env, `sug:${chatId}`, JSON.stringify(clean), { expirationTtl: 3600 });
@@ -637,7 +652,7 @@ function localSuggest(q, reply) {
     return ["اختبرني", "مثال تاني", "خطة أسبوع"];
   if (has(/سعر|تكلفة|جنيه|دولار|مصاريف|ميزانية/))
     return ["قارن بالبدائل", "احسبها تاني", "وفّر إزاي"];
-  return ["وضّح أكتر", "مثال عملي", "لخصلي في سطرين"];
+  return [];   // مفيش اقتراح مناسب؟ بلاش أزرار أحسن من أزرار مش ليها معنى
 }
 
 async function buildKb(env, chatId, text, local = null) {
@@ -645,8 +660,10 @@ async function buildKb(env, chatId, text, local = null) {
   const rows = [];
   // أزرار موضوعية على حسب السؤال/الرد — من غير أي موديل
   const topic = local || localSuggest(text, text);
-  await sput(env, `sug:${chatId}`, JSON.stringify(topic), { expirationTtl: 3600 });
-  rows.push(topic.map((lbl, i) => ({ text: lbl, callback_data: `sug:${i}` })));
+  if (Array.isArray(topic) && topic.length) {
+    await sput(env, `sug:${chatId}`, JSON.stringify(topic), { expirationTtl: 3600 });
+    rows.push(topic.map((lbl, i) => ({ text: lbl, callback_data: `sug:${i}` })));
+  }
   if (opts.length) {
     await sput(env, `opts:${chatId}`, JSON.stringify(opts), { expirationTtl: 3600 });
     for (let i = 0; i < opts.length; i += 3) {
@@ -1102,7 +1119,7 @@ async function statBump(env, name, ok, ttftMs) {
   if (true) return;   // اتقفل: حد الكتابة اليومي
   try {
     const k = `pstat:${new Date().toISOString().slice(0, 10)}:${name}`;
-    const cur = (await env.STATE.get(k, "json")) || { ok: 0, fail: 0, ttft: 0, n: 0 };
+    const cur = (await sget(env, k, "json")) || { ok: 0, fail: 0, ttft: 0, n: 0 };
     if (ok) { cur.ok++; cur.ttft += ttftMs || 0; cur.n++; } else cur.fail++;
     await sput(env, k, JSON.stringify(cur), { expirationTtl: 172800 });
   } catch (e) {}
@@ -1687,6 +1704,24 @@ async function handleMessageInner(env, msg) {
     return;
   }
 
+  // رسالة قصيرة مبهمة («ممكن» «تمام» «؟» «ليه»): سؤال توضيحي قصير بدل ما البوت يفتح مسار من دماغه
+  if (rawText && !msg.voice && !msg.audio && !msg.photo && !msg.document && !msg.video && !rawText.startsWith("/")) {
+    const normV = normalizeAr(rawText).replace(/[؟?.,،!:؛]/g, " ").trim();
+    const wV = normV.split(/\s+/).filter(Boolean);
+    const VAGUE = /^(ممكن|تمام|طيب|ماشي|خلاص|أوكي|اوكي|أوك|ok|okay|يعني|إيه|ايه|ليه|ازاي|إزاي|أه|اه|لا|لأ|امم|مم|؟)$/;
+    const onlyMarks = !/[A-Za-z0-9\u0621-\u064A]/.test(rawText);   // حروف أو أرقام بس؛ علامات الترقيم وحدها مش سؤال
+    if (onlyMarks || (wV.length > 0 && wV.length <= 3 && wV.every((x) => VAGUE.test(x)))) {
+      let pending = null;
+      try { const dV = await docGet(env, chatId); pending = (dV && (dV.awaiting || dV.pending)) || null; } catch (e) {}
+      if (!pending) { try { pending = await sget(env, `awaiting:${chatId}`); } catch (e) {} }
+      if (!pending) {
+        const nm = String(chatId) === String((env.OWNER_CHAT_ID || "").trim()) ? " يا إبراهيم" : "";
+        const line = onlyMarks ? `قصدك إيه${nm}؟` : `ممكن توضح${nm} أكتر؟ إيه اللي في دماغك؟`;
+        await sendText(env, chatId, line);
+        return;
+      }
+    }
+  }
   const bareVoiceRequest = /^\s*(فويس|صوت|رد صوتي|رد بالصوت|عايز فويس|ابعت فويس|قول بصوتك)\s*[؟!.،]*\s*$/i.test(rawText);
   if (!text.startsWith("/") && rawText && !bareVoiceRequest && !msg.voice && !msg.audio && !msg.document && !msg.video && !msg.photo) {
     const words = normalizeAr(rawText).split(" ").filter(Boolean);
@@ -2385,7 +2420,7 @@ export default {
           })())
         : false;
       const out = CAPTURE; CAPTURE = null; globalThis.__CAPTURE = null;
-      const stored = await env.STATE.get(`model:${chat}`);
+      const stored = await sget(env, `model:${chat}`);
       return json({ ok: true, handled, stored, sent: out });
     }
 
@@ -2397,7 +2432,7 @@ export default {
     if (url.pathname === "/subcheck") {
       if (env.WEBHOOK_SECRET && request.headers.get("x-secret") !== env.WEBHOOK_SECRET) return json({ ok: false }, 403);
       const stampKey = `subsent:${features.cairoDayStr()}`;
-      if (await env.STATE.get(stampKey)) return json({ ok: true, skipped: "already" });
+      if (await sget(env, stampKey)) return json({ ok: true, skipped: "already" });
       await sput(env, stampKey, "1", { expirationTtl: 172800 });
       await billing.dailyCheck(env);
       return json({ ok: true, day: features.cairoDayStr() });
@@ -2512,7 +2547,7 @@ export default {
       const cb = update.callback_query;
       const chatId = String(cb.message?.chat?.id || cb.from?.id || "");
       const idx = Number(String(cb.data).slice(4)) || 0;
-      const list = (await env.STATE.get(`sug:${chatId}`, "json")) || [];
+      const list = (await sget(env, `sug:${chatId}`, "json")) || [];
       const choice = list[idx];
       await tg(env, "answerCallbackQuery", { callback_query_id: cb.id, text: choice ? `اخترت: ${choice}` : "مش متاح" });
       if (choice) ctx.waitUntil(handleMessage(env, { message_id: Math.floor(Math.random() * 1e9), chat: { id: chatId }, text: choice, from: cb.from }));
@@ -2523,7 +2558,7 @@ export default {
       const cb = update.callback_query;
       const chatId = String(cb.message?.chat?.id || cb.from?.id || "");
       const idx = Number(String(cb.data).slice(4)) || 0;
-      const opts = (await env.STATE.get(`opts:${chatId}`, "json")) || [];
+      const opts = (await sget(env, `opts:${chatId}`, "json")) || [];
       const choice = opts[idx];
       await tg(env, "answerCallbackQuery", { callback_query_id: cb.id, text: choice ? `اخترت: ${choice}` : "مش متاح" });
       if (choice) {
