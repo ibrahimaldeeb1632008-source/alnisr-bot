@@ -3,12 +3,19 @@
  * Gemini Interactions API + Telegram webhook + KV للتخزين.
  */
 
-import billing from "./billing.js";
+import * as billing from "./billing.js";
+import * as features from "./features.js";
+import * as appapi from "./appapi.js";
+billing.setDocHelpers(docGet, docPatch);
+features.setDocHelpers(docGet, docPatch);
+export { Ticker, UserDoc } from "./features.js";
+
+async function sput(env, k, v, o) { try { await env.STATE.put(k, v, o); } catch (e) {} }
 
 const TG_API = (env) => `https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}`;
 const GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/interactions";
 const MAX_OUT = 400;
-const MAX_TURNS = 10;
+const MAX_TURNS = 5;
 
 // ---------------------------------------------------------------- helpers
 
@@ -50,7 +57,147 @@ function todayCairo() {
   }).format(new Date());
 }
 
+function cleanMd(s) {
+  return String(s || "")
+    .replace(/\*\*([^*\n]{1,300})\*\*/g, "$1")
+    .replace(/__([^_\n]{1,300})__/g, "$1")
+    .replace(/`([^`\n]{1,300})`/g, "$1")
+    .replace(/^\s*#{1,6}\s*/gm, "")
+    .replace(/[*_]{1,2}/g, "");
+}
+
+// ---------------------------------------------------------------- واتساب (Meta Cloud API)
+// مسار كامل لكنه مش متفعّل: بيشتغل بس لما WHATSAPP_TOKEN + WHATSAPP_PHONE_ID يتسجلوا.
+const WA_GRAPH = "https://graph.facebook.com/v21.0";
+
+async function waGraph(env, path, body) {
+  const res = await fetch(`${WA_GRAPH}/${path}`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${env.WHATSAPP_TOKEN}`, "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  try { return await res.json(); } catch { return { error: { message: "bad json" } }; }
+}
+
+function waConfigured(env) {
+  return !!(env.WHATSAPP_TOKEN && env.WHATSAPP_PHONE_ID);
+}
+
+// نافذة الخدمة ٢٤ ساعة: ممنوع نبعت رسالة حرة برّه النافذة
+async function waWindowOpen(env, phone) {
+  try {
+    const at = Number(await env.STATE.get(`wa:last:${phone}`)) || 0;
+    return at && Date.now() - at < 24 * 3600 * 1000;
+  } catch (e) { return true; }
+}
+
+async function waSendText(env, phone, text) {
+  if (!waConfigured(env)) return { ok: false, error: "wa not configured" };
+  if (!(await waWindowOpen(env, phone))) return { ok: false, error: "window closed" };
+  const out = await waGraph(env, `${env.WHATSAPP_PHONE_ID}/messages`, {
+    messaging_product: "whatsapp", recipient_type: "individual", to: phone, type: "text",
+    text: { preview_url: false, body: String(text || "").slice(0, 4000) },
+  });
+  return { ok: !!out.messages, raw: out };
+}
+
+async function waUploadMedia(env, b64, mime, name) {
+  const bin = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+  const form = new FormData();
+  form.append("messaging_product", "whatsapp");
+  form.append("file", new Blob([bin], { type: mime }), name);
+  const res = await fetch(`${WA_GRAPH}/${env.WHATSAPP_PHONE_ID}/media`, {
+    method: "POST", headers: { authorization: `Bearer ${env.WHATSAPP_TOKEN}` }, body: form,
+  });
+  const out = await res.json().catch(() => ({}));
+  return out.id || null;
+}
+
+async function waSendMedia(env, phone, kind, b64, mime, caption = "") {
+  if (!waConfigured(env)) return { ok: false, error: "wa not configured" };
+  if (!(await waWindowOpen(env, phone))) return { ok: false, error: "window closed" };
+  const id = await waUploadMedia(env, b64, mime, kind === "image" ? "image.jpg" : "audio.mp3");
+  if (!id) return { ok: false, error: "upload failed" };
+  const type = kind === "image" ? "image" : "audio";
+  const payload = { messaging_product: "whatsapp", recipient_type: "individual", to: phone, type, [type]: { id } };
+  if (kind === "image" && caption) payload.image.caption = String(caption).slice(0, 900);
+  const out = await waGraph(env, `${env.WHATSAPP_PHONE_ID}/messages`, payload);
+  return { ok: !!out.messages, raw: out };
+}
+
+// تحويل نداءات تليجرام لواجهة واتساب لما يكون الرد رايح لواتساب
+async function waRoute(env, method, payload) {
+  const to = env.__WA.to;
+  if (method === "sendChatAction") return { ok: true };
+  if (method === "sendMessage") {
+    const txt = String(payload.text || "").replace(/<[^>]+>/g, "");
+    return await waSendText(env, to, txt);
+  }
+  if (method === "sendPhoto" && payload.__b64) return await waSendMedia(env, to, "image", payload.__b64, "image/jpeg", payload.caption || "");
+  if (method === "sendVoice" && payload.__b64) return await waSendMedia(env, to, "audio", payload.__b64, payload.__mime || "audio/mpeg");
+  return { ok: true };
+}
+
+// استقبال webhook واتساب: تحقق GET + توقيع HMAC على POST
+async function handleWaWebhook(request, env, url) {
+  if (request.method === "GET") {
+    const mode = url.searchParams.get("hub.mode");
+    const token = url.searchParams.get("hub.verify_token");
+    const challenge = url.searchParams.get("hub.challenge") || "";
+    if (mode === "subscribe" && env.WA_VERIFY_TOKEN && token === env.WA_VERIFY_TOKEN) {
+      return new Response(challenge, { status: 200, headers: { "content-type": "text/plain" } });
+    }
+    return new Response("forbidden", { status: 403 });
+  }
+  const raw = await request.text();
+  if (env.WHATSAPP_APP_SECRET) {
+    const sig = request.headers.get("x-hub-signature-256") || "";
+    const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(env.WHATSAPP_APP_SECRET), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+    const mac = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(raw));
+    const mine = "sha256=" + [...new Uint8Array(mac)].map((b) => b.toString(16).padStart(2, "0")).join("");
+    if (sig !== mine) return json({ ok: false, error: "bad signature" }, 401);
+  }
+  let body = {};
+  try { body = JSON.parse(raw); } catch { return json({ ok: true }); }
+  if (!waConfigured(env)) return json({ ok: true, note: "wa not configured" });
+  const jobs = [];
+  for (const entry of body.entry || []) {
+    for (const ch of entry.changes || []) {
+      const v = ch.value || {};
+      for (const m of v.messages || []) {
+        const from = m.from;
+        const text = m.text?.body || m.button?.text || m.interactive?.button_reply?.title || "";
+        if (!from) continue;
+        try { await sput(env, `wa:last:${from}`, String(Date.now()), { expirationTtl: 60 * 60 * 48 }); } catch (e) {}
+        if (!text) {
+          jobs.push(waSendText(env, from, "أنا النسر العظيم — بقرأ النص بس دلوقتي. اكتبلي طلبك وأنا أرد."));
+          continue;
+        }
+        const chatId = `wa:${from}`;
+        const env2 = { ...env, __WA: { to: from } };
+        const fakeMsg = {
+          message_id: Date.now(),
+          chat: { id: chatId },
+          from: { id: from, first_name: "مستخدم واتساب" },
+          text,
+        };
+        jobs.push(handleMessage(env2, fakeMsg).catch((e) => waSendText(env, from, "حصلت مشكلة، جرّب تاني.")));
+      }
+    }
+  }
+  if (jobs.length) { try { await Promise.all(jobs); } catch (e) {} }
+  return json({ ok: true, handled: jobs.length });
+}
+
 async function tg(env, method, payload) {
+  if (env && env.__CAP) {
+    const id = (env.__CAP_ID = (env.__CAP_ID || 1) + 1);
+    const clean = { ...(payload || {}) };
+    if (typeof clean.text === "string") clean.text = cleanMd(clean.text);
+    env.__CAP.push({ method, payload: { ...clean, message_id: (payload && payload.message_id) || id } });
+    return { ok: true, result: { message_id: (payload && payload.message_id) || id } };
+  }
+  if (env && env.__WA) return await waRoute(env, method, payload);
   const res = await fetch(`${TG_API(env)}/${method}`, {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -78,7 +225,9 @@ let CAPTURE = null;
 async function sendText(env, chatId, text) {
   if (CAPTURE) { CAPTURE.push(String(text)); return true; }
   for (const chunk of splitMessage(text)) {
-    await tg(env, "sendMessage", { chat_id: chatId, text: chunk, disable_web_page_preview: true });
+    const html = mdToHtml(chunk);
+    const r = await tg(env, "sendMessage", { chat_id: chatId, text: html, parse_mode: "HTML", disable_web_page_preview: true });
+    if (r && r.ok === false) await tg(env, "sendMessage", { chat_id: chatId, text: chunk, disable_web_page_preview: true });
   }
 }
 
@@ -123,24 +272,392 @@ function toB64(buf) {
 }
 
 
+// كاش داخلي (Cache API) لقراءات المستخدم: بيلغي الحاجة لقراءة KV في كل رسالة
+const CACHE_BASE = "https://cache.internal/";
+const cacheUrl = (key) => CACHE_BASE + encodeURIComponent(key);
+
+async function kvGetCached(env, key, ttl = 300) {
+  try {
+    const hit = await caches.default.match(cacheUrl(key));
+    if (hit) return await hit.json();
+  } catch (e) { /* الكاش مش حرج */ }
+  const val = await env.STATE.get(key, "json");
+  if (val !== null && val !== undefined) {
+    try {
+      await caches.default.put(cacheUrl(key), new Response(JSON.stringify(val), {
+        headers: { "cache-control": `max-age=${ttl}` },
+      }));
+    } catch (e) { /* مش حرج */ }
+  }
+  return val;
+}
+
+async function kvPutCached(env, key, value, opts = {}, ttl = 300) {
+  try { await sput(env, key, JSON.stringify(value), opts); } catch (e) { return; }
+  try {
+    await caches.default.put(cacheUrl(key), new Response(JSON.stringify(value), {
+      headers: { "cache-control": `max-age=${ttl}` },
+    }));
+  } catch (e) { /* مش حرج */ }
+}
+
+async function kvDelCached(env, key) {
+  await env.STATE.delete(key);
+  try { await caches.default.delete(cacheUrl(key)); } catch (e) {}
+}
+
 async function sha256hex(str) {
   const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(str));
   return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("").toUpperCase();
 }
 
 // الصوت كله من جوجل (Charon) للجميع. مفيش أي مزود تاني. لو الحصة خلصت → نص.
-async function synthesize(env, text) {
-  try {
-    const b64 = await ttsMp3(env, text, "charon");
-    return { b64, mime: "audio/mpeg", name: "reply.mp3", voice: "charon" };
-  } catch (e) {
-    const err = new Error(String(e));
-    err.allQuota = /429|quota|rate limit|exceeded/i.test(String(e));
-    throw err;
+// ثواني لحد ١٠ صباح القاهرة الجاية (وقت تجدد حصة جوجل الصوتية)
+function secsToNextTtsReset() {
+  const now = Date.now();
+  const cairo = new Date(now + 2 * 3600 * 1000); // UTC+2
+  const target = Date.UTC(cairo.getUTCFullYear(), cairo.getUTCMonth(), cairo.getUTCDate(), 8, 0, 0);
+  let ms = target - (now % 86400000 + Date.UTC(cairo.getUTCFullYear(), cairo.getUTCMonth(), cairo.getUTCDate()) - Date.UTC(cairo.getUTCFullYear(), cairo.getUTCMonth(), cairo.getUTCDate()));
+  const dayStartUtc = Date.UTC(cairo.getUTCFullYear(), cairo.getUTCMonth(), cairo.getUTCDate()) - 2 * 3600 * 1000;
+  ms = target - dayStartUtc - (now - dayStartUtc);
+  if (ms <= 0) ms += 86400000;
+  return Math.max(300, Math.round(ms / 1000));
+}
+
+async function groqTts(env, text) {
+  const key = env.GROQ_TTS_KEY || env.GROQ_API_KEY;
+  if (!key) throw new Error("groq tts: no key");
+  const res = await fetch("https://api.groq.com/openai/v1/audio/speech", {
+    method: "POST",
+    headers: { authorization: `Bearer ${key}`, "content-type": "application/json" },
+    body: JSON.stringify({
+      model: env.GROQ_TTS_MODEL || "canopylabs/orpheus-arabic-saudi",
+      voice: env.GROQ_TTS_VOICE || "fahad",
+      input: String(text || "").slice(0, 600),
+      response_format: "wav",
+    }),
+  });
+  if (!res.ok) {
+    const body = (await res.text()).slice(0, 150);
+    const e = new Error(`groq tts ${res.status}: ${body}`);
+    e.status = res.status;
+    throw e;
   }
+  const buf = await res.arrayBuffer();
+  if (!buf || !buf.byteLength) throw new Error("groq tts: empty audio");
+  return { b64: toB64(buf), mime: "audio/wav", name: "reply.wav", voice: "fahad", provider: "groq" };
+}
+
+// الصوت: Groq (orpheus fahad) الأول، وبعده Gemini Charon، ولو الاتنين وقعوا → نص.
+async function synthesize(env, text, retries = 2) {
+  let groqErr = null;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      return await groqTts(env, text);
+    } catch (e) {
+      groqErr = e;
+      if (attempt < retries && (e.status === 429 || /429|rate limit|quota/i.test(String(e)))) {
+        await new Promise((r) => setTimeout(r, 800 * (attempt + 1)));
+        continue;
+      }
+      break;
+    }
+  }
+  // الاحتياطي: Gemini Charon
+  let lastErr = null;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      const b64 = await ttsMp3(env, text, "charon");
+      return { b64, mime: "audio/mpeg", name: "reply.mp3", voice: "charon", provider: "gemini" };
+    } catch (e) {
+      lastErr = e;
+      const transient = /429|quota|rate limit|exceeded/i.test(String(e));
+      if (attempt < retries && transient) { await new Promise((r) => setTimeout(r, 1200 * (attempt + 1))); continue; }
+      break;
+    }
+  }
+  const err = new Error(`groq: ${String(groqErr).slice(0, 120)} | gemini: ${String(lastErr).slice(0, 120)}`);
+  err.allQuota = /429|quota|rate limit|exceeded/i.test(String(lastErr)) || /429|rate limit|quota/i.test(String(groqErr));
+  throw err;
+}
+
+// الأحاديث: لازم تتطابق مع نص صحيح البخاري/مسلم المخزّن، وإلا بتتشال
+const DIAC_RE = /[\u0617-\u061A\u064B-\u0652\u0670\u06D6-\u06ED]/g;
+function normHadith(x) {
+  let t = String(x || "").replace(DIAC_RE, "");
+  t = t.replace(/[أإآٱ]/g, "ا").replace(/[ىي]/g, "ي").replace(/[ةه]/g, "ه");
+  t = t.replace(/[^\u0621-\u064A0-9 ]/g, " ").replace(/\s+/g, " ").trim();
+  return t;
+}
+
+let HADITH_MEMO = null;
+async function hadithIndex(env) {
+  if (HADITH_MEMO) return HADITH_MEMO;
+  const load = async (book) => {
+    try {
+      const hit = await caches.default.match(cacheUrl(`hadith:${book}`));
+      const txt = hit ? await hit.text() : await env.STATE.get(`hadith:${book}`);
+      if (!txt) return [];
+      if (!hit) {
+        try { await caches.default.put(cacheUrl(`hadith:${book}`), new Response(txt, { headers: { "cache-control": "max-age=3600" } })); } catch (e) {}
+      }
+      return JSON.parse(txt);
+    } catch (e) { return []; }
+  };
+  const [b, m] = await Promise.all([load("bukhari"), load("muslim")]);
+  HADITH_MEMO = [...b, ...m];
+  return HADITH_MEMO;
+}
+
+/** بيدوّر على نص الحديث في الصحيحين. بيرجع {book, number} أو null */
+async function verifyHadith(env, quote) {
+  const q = normHadith(quote);
+  if (q.length < 15) return null;
+  const idx = await hadithIndex(env);
+  // بنجرب نوافذ من أول النص ووسطه وآخره: الموديل بيكتب الحديث بصياغة قريبة مش حرفية
+  const wins = new Set();
+  const sizes = [70, 45, 30];
+  for (const size of sizes) {
+    if (q.length < size) continue;
+    for (const startFrac of [0, 0.25, 0.5, 0.7]) {
+      const start = Math.floor((q.length - size) * startFrac);
+      wins.add(q.slice(start, start + size));
+    }
+  }
+  if (!wins.size && q.length >= 12) wins.add(q);
+  for (const w of wins) {
+    if (w.length < 12) continue;
+    for (const it of idx) if (it.s && it.s.includes(w)) return { book: it.b, number: it.n };
+  }
+  return null;
+}
+
+const BOOK_AR = { bukhari: "البخاري", muslim: "مسلم" };
+
+// بنشيل أي مرجع حديث الموديل كتبه بنفسه قبل ما نحط المرجع المتحقق
+function cleanModelRefs(t) {
+  let x = String(t || "");
+  x = x.replace(/\((?:صحيح\s+)?(?:البخاري|مسلم|أبو\s*داود|الترمذي|النسائي|ابن\s*ماجه|أحمد)[^)]{0,60}\)/g, "");
+  x = x.replace(/(?:رواه|روى|أخرجه)\s+(?:البخاري|مسلم|أبو\s*داود|الترمذي|النسائي|ابن\s*ماجه)[^\n.،]{0,25}/g, "");
+  x = x.replace(/\(\s*[،,]\s*/g, "(").replace(/\s*[،,]\s*\)/g, ")");
+  return x.replace(/[ \t]{2,}/g, " ").replace(/\s+([.،])/g, "$1");
+}
+
+/** بيمسح/يثبّت أي حديث في الرد حسب التحقق */
+async function checkHadiths(env, text, chatId) {
+  const pre = cleanModelRefs(text);
+  const spans = [...String(pre).matchAll(/[«"]([^«»"]{25,400})[»"]/g)];
+  if (!spans.length) return { text, changed: 0, used: [] };
+  let out = String(pre);
+  let changed = 0;
+  const used = [];
+  for (const m of spans) {
+    const quote = m[1];
+    const v = await verifyHadith(env, quote);
+    if (v) {
+      const ref = ` (رواه ${BOOK_AR[v.book] || v.book}، رقم ${v.number})`;
+      out = out.replace(m[0], `«${quote}»${ref}`);
+      used.push({ quote: quote.slice(0, 80), book: v.book, number: v.number });
+    } else {
+      // مش موجود في الصحيحين: نشيل الجملة اللي فيها الاقتباس
+      const esc = m[0].replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const re = new RegExp(`[^.!؟\\n]*${esc}[^.!؟\\n]*[.!؟]?`, "g");
+      out = out.replace(re, "");
+      changed++;
+    }
+  }
+  if (used.length) {
+    const k = `hadithlog:${features.cairoDayStr()}`;
+    try {
+      const prev = (await env.STATE.get(k, "json")) || [];
+      await sput(env, k, JSON.stringify(prev.concat(used).slice(-200)), { expirationTtl: 172800 });
+    } catch (e) {}
+  }
+  if (changed) {
+    try {
+      const k2 = `hadithreject:${features.cairoDayStr()}`;
+      await sput(env, k2, String(Number(await env.STATE.get(k2) || 0) + changed), { expirationTtl: 172800 });
+    } catch (e) {}
+    out = out.replace(/\n{3,}/g, "\n\n").trim();
+    if (out.length < 40) out = "مش هقدر أستشهد بحديث من غير مرجع موثوق. اسألني عن الآيات أو الأحكام وأنا أجاوبك من المصادر المتاحة.";
+  }
+  out = out.replace(/(\(رواه [^)]{2,40}\))\s*\(\s*\d{1,5}\s*\)/g, "$1");
+  out = out.replace(/\s*\(\s*\d{1,5}\s*\)\s*(\(رواه)/g, " $1");
+  return { text: out.replace(/\n{3,}/g, "\n\n").trim(), changed, used };
+}
+
+// تلميحات محتوى: بتتحقن في التعليمات لما الطلب يخص فيديو/يوتيوب
+const CONTENT_HINTS = [
+  { re: /(سكريبت|script)/i, hint: "المطلوب سكريبت فيديو: اكتبه بمشاهد مرقّمة (هوك أول ٣ ثواني، جسم، خاتمة بدعوة للتفاعل)، وكل مشهد بسطر فيه الصورة + الكلام + مدة تقريبية. خليه بالعامية المصرية اللي تتقال." },
+  { re: /(عنوان|عناوين|title)/i, hint: "المطلوب عناوين: ادّي ٥ عناوين مختلفة الزاوية (سؤال، رقم، مفاجأة، فايدة، تحذير)، كل واحد أقل من ٦٠ حرف وقابل للنقر من غير مبالغة كاذبة." },
+  { re: /(وصف|هاشتاج|هاشتاجات|hashtag)/i, hint: "المطلوب وصف يوتيوب: أول سطرين فيهما كلمات البحث، بعدهم ٣-٥ سطور فايدة، وفي الآخر ١٠-١٥ هاشتاج مناسبين." },
+  { re: /(سلسلة|سلسله|series)/i, hint: "المطلوب أفكار سلسلة: ٥-٧ حلقات مرتبة، كل حلقة عنوان + فكرة في سطر + ليه الناس هتتابع." },
+  { re: /(شورت|شورتس|shorts|ريلز|reels)/i, hint: "المطلوب تقسيم لشورتس: قسّم المحتوى لمقاطع ٢٠-٤٥ ثانية، وكل مقطع بتوقيته من الفيديو الأصلي + هوك." },
+  { re: /(ثامبنيل|thumbnail|صورة مصغرة)/i, hint: "المطلوب أفكار ثامبنيل: ٥ أفكار بوصف بصري دقيق (إيه في الصورة، النص القصير اللي عليها، الألوان)." },
+  { re: /(تعليق مثبت|مثبت)/i, hint: "المطلوب تعليق مثبت: تعليق قصير يشجع التفاعل ويسأل سؤال واحد." },
+  { re: /(قصة\s*نبي|قصص\s*الأنبياء|قصص\s*الانبياء|سيرة\s*النبي)/i, hint: "المطلوب قصة نبي: احكي القصة من القرآن الكريم بس (سورة وآية لكل مشهد)، بترتيب زمني، وبعامية مبسطة. ممنوع أي تفصيل مش في القرآن أو حديث صحيح، وممنوع الإسرائيليات، ولو فيه تفصيل مش ثابت قول: الله أعلم." },
+  { re: /(ترجم|ترجمة|translate)/i, hint: "المطلوب ترجمة: ترجم النص كامل من غير تلخيص ولا حذف، وحافظ على النبرة والأسماء والأرقام زي ما هي، ولو فيه مصطلح غامض سيب الأصل بين قوسين." },
+  { re: /(لخص|تلخيص|ملخص|summary)/i, hint: "المطلوب تلخيص: ٥-٧ نقاط قصيرة بالأهم الأول، وكل نقطة سطر واحد، وفي الآخر سطر «الخلاصة في جملة»." },
+];
+
+const SIMPLE_RE = /(ببساطة|ببساطه|زي طفل|زى طفل|بسطها|بسّطها|زي صاحبي|زى صاحبى)/i;
+const DETAIL_RE = /(بالتفصيل|بالتفصيل|تفصيل|اشرح بالتفصيل)/i;
+
+function styleHint(text) {
+  const t = String(text || "");
+  if (RELIGIOUS_RE.test(t)) {
+    return "\n\nأسلوب الشرح الديني (وضع الشيخ): عربية فصحى مبسطة بأدب ووقار، بلا هزار ولا إيموجي. البنية: الحكم/المعنى في جملة واضحة أولًا، ثم الدليل (آية من المصحف أو حديث متحقق بمرجعه ورقمه)، ثم تفصيل مبسط، ثم مثال واقعي، ثم تنبيه قصير. «ﷺ» بعد النبي، «رحمه الله» عند ذكر العلماء، «سبحانه وتعالى» عند ذكر الله بلا مبالغة. لو المسألة خلافية: «وفيها خلاف بين أهل العلم» + الأقوال باختصار + «والراجح كذا» فقط لو الراجح واضح. ممنوع نسبة قول لعالِم بغير مصدر."
+      + (SIMPLE_RE.test(t) ? "\n(المستخدم طلب تبسيط: خفف الأسلوب وبسّط من غير ما تفقد الدليل.)" : "");
+  }
+  return "\n\nأسلوب الشرح: يعني إيه ببساطة → ليه/إزاي بيحصل → مثال واقعي → أهم نقطة تفتكرها. من غير عناوين متكلفة ولا مقدمات. ممنوع تأليف أرقام أو إحصاءات أو تواريخ — لو مش متأكد قول «مش متأكد». لو فيه خطوات عملية خليها مرقمة."
+    + (SIMPLE_RE.test(t) ? "\n(المستخدم طلب تبسيط جدًا: زي ما تشرح لطفل، جمل قصيرة جدًا وأمثلة من حياته.)" : "")
+    + (DETAIL_RE.test(t) ? "\n(المستخدم طلب تفصيل: وسّع بأرقام وأمثلة وخطوات.)" : "");
+}
+
+function contentHint(text) {
+  const t = String(text || "");
+  const found = CONTENT_HINTS.filter((c) => c.re.test(t)).slice(0, 2).map((c) => c.hint);
+  return found.length ? "\n\n" + found.join("\n") : "";
+}
+
+function mdToHtml(text) {
+  let t = String(text || "");
+  t = t.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  t = t.replace(/\*\*([^*\n]{1,200})\*\*/g, "<b>$1</b>");
+  t = t.replace(/(^|[^*])\*([^*\n]{1,200})\*(?!\*)/g, "$1<b>$2</b>");
+  t = t.replace(/__([^_\n]{1,200})__/g, "<b>$1</b>");
+  t = t.replace(/`([^`\n]{1,200})`/g, "<code>$1</code>");
+  t = t.replace(/^\s*#{1,6}\s*/gm, "");
+  t = t.replace(/[*_]{1,2}/g, "");
+  return t;
+}
+
+/** يطلع اختيارات مرقّمة قصيرة من آخر الرد ويحوّلها أزرار */
+function extractOptions(text) {
+  const lines = String(text || "").split("\n");
+  const opts = [];
+  for (const raw of lines) {
+    const line = raw.trim();
+    const m = line.match(/^(?:[١-٩]|[1-9])[).\-]\s*(.+)$/);
+    if (!m) continue;
+    let label = m[1].replace(/[*_`]/g, "").trim();
+    const colon = label.split(/[:：]/)[0].trim();
+    if (colon.length >= 3 && colon.length <= 40) label = colon;
+    else {
+      const words = label.split(/\s+/).slice(0, 5).join(" ").replace(/[،,.]$/, "");
+      label = words;
+    }
+    if (label.length >= 3 && label.length <= 42) opts.push(label);
+  }
+  if (opts.length < 3 || opts.length > 8) return [];
+  return opts.slice(0, 8);
+}
+
+const QUICK_KB = {
+  inline_keyboard: [[
+    { text: "وضّح أكتر", callback_data: "act:more" },
+    { text: "مثال", callback_data: "act:ex" },
+    { text: "ابعت فويس", callback_data: "act:voice" },
+  ]],
+};
+
+async function sendTextKb(env, chatId, text, kb) {
+  PLACE.delete(String(chatId));
+  if (CAPTURE) {
+    CAPTURE.push(text);
+    if (kb) CAPTURE.push(`[أزرار: ${kb.inline_keyboard.flat().map((b) => `${b.text} → ${b.callback_data}`).join(" | ")}]`);
+    return -1;
+  }
+  const html = mdToHtml(text);
+  const r = await tg(env, "sendMessage", { chat_id: chatId, text: html, parse_mode: "HTML", reply_markup: kb });
+  if (r && r.ok === false) {
+    const r2 = await tg(env, "sendMessage", { chat_id: chatId, text: String(text).replace(/[*_`#]/g, ""), reply_markup: kb });
+    return r2?.result?.message_id || null;
+  }
+  return r?.result?.message_id || null;
+}
+
+const PLACE = new Map();
+async function sendPlaceholder(env, chatId, text) {
+  if (CAPTURE) { CAPTURE.push(`[مؤقت: ${text}]`); return -1; }
+  const r = await tg(env, "sendMessage", { chat_id: chatId, text });
+  const id = r?.result?.message_id || null;
+  if (id) PLACE.set(String(chatId), id);
+  return id;
+}
+
+async function editTextKb(env, chatId, messageId, text, kb) {
+  PLACE.delete(String(chatId));
+  if (CAPTURE || !messageId || messageId === -1) {
+    if (CAPTURE) {
+      CAPTURE.push(text);
+      if (kb) CAPTURE.push(`[أزرار: ${kb.inline_keyboard.flat().map((b) => `${b.text} → ${b.callback_data}`).join(" | ")}]`);
+    }
+    return;
+  }
+  const html = mdToHtml(text);
+  const r = await tg(env, "editMessageText", { chat_id: chatId, message_id: messageId, text: html, parse_mode: "HTML", reply_markup: kb });
+  if (!r || r.ok === false) return await sendTextKb(env, chatId, text, kb);
+  return messageId;
+}
+
+/** ٣ أزرار مقترحة على حسب موضوع الرد — بتتولد بعد ظهور الرد، مش بتأخره */
+async function suggestButtons(env, chatId, replyText) {
+  try {
+    const out = await groqChat(env,
+      [{ type: "text", text: `الرد ده اتبعت لمستخدم في تليجرام:\n"""${String(replyText).slice(0, 700)}"""\n\nاقترح ٣ أزرار قصيرة (٢-٤ كلمات) بالعامية المصرية تكون الخطوة الجاية المنطقية من الموضوع (لو الموضوع فيديو: اكتب السكريبت/عناوين/كابشن — دين: الدليل/المصدر/وضّح أكتر — مذاكرة: خطة أسبوع/اختبرني/مثال). ممنوع كلمات إنجليزي أو عبارات عامة زي «اقرأ المزيد». رجّع JSON بس بالشكل: {"b":["...","...","..."]}` }],
+      "", 400, false, env.GROQ_MODEL_2 || "openai/gpt-oss-120b", 6000, "", "");
+    const m = out.text.match(/\{[\s\S]*\}/);
+    const arr = JSON.parse(m ? m[0] : out.text).b;
+    const clean = (arr || []).filter((x) => typeof x === "string" && x.trim())
+      .map((x) => x.trim().replace(/[*_`"]/g, "").slice(0, 26))
+      .filter((x) => /[\u0600-\u06FF]/.test(x) && !/[a-zA-Z]{4,}/.test(x))
+      .slice(0, 3);
+    if (clean.length < 3) return null;
+    // التخزين هنا مش أساسي: لو KV وقع، الأزرار تطلع برضه
+    try {
+      const last = await env.STATE.get(`suglast:${chatId}`, "json");
+      if (last && JSON.stringify(last) === JSON.stringify(clean)) return clean;
+      await sput(env, `suglast:${chatId}`, JSON.stringify(clean), { expirationTtl: 3600 });
+      await sput(env, `sug:${chatId}`, JSON.stringify(clean), { expirationTtl: 3600 });
+    } catch (e) {}
+    return clean;
+  } catch (e) { return null; }
+}
+
+/** اقتراحات محلية سريعة من غير موديل — بتشتغل حتى لو كل المزوّدين وقعوا */
+function localSuggest(q, reply) {
+  const s = `${q} ${reply}`;
+  const has = (re) => re.test(s);
+  if (has(/صلا|وضو|زكا|صوم|صيام|حج|عمرة|حديث|قرآن|قران|دعاء|سنة|فقه|حكم|حرام|حلال/))
+    return ["الدليل من السنة", "الخطوات بالترتيب", "اختبرني فيه"];
+  if (has(/فيديو|شورت|يوتيوب|ريلز|مونتاج|سكريبت/))
+    return ["اكتب سكريبت", "عناوين بديلة", "كابشن"];
+  if (has(/درس|مذاكرة|امتحان|منهج|انجليزي|كلمات|لغة/))
+    return ["اختبرني", "مثال تاني", "خطة أسبوع"];
+  if (has(/سعر|تكلفة|جنيه|دولار|مصاريف|ميزانية/))
+    return ["قارن بالبدائل", "احسبها تاني", "وفّر إزاي"];
+  return ["وضّح أكتر", "مثال عملي", "لخصلي في سطرين"];
+}
+
+async function buildKb(env, chatId, text, local = null) {
+  const opts = extractOptions(text);
+  const rows = [];
+  // أزرار موضوعية على حسب السؤال/الرد — من غير أي موديل
+  const topic = local || localSuggest(text, text);
+  await sput(env, `sug:${chatId}`, JSON.stringify(topic), { expirationTtl: 3600 });
+  rows.push(topic.map((lbl, i) => ({ text: lbl, callback_data: `sug:${i}` })));
+  if (opts.length) {
+    await sput(env, `opts:${chatId}`, JSON.stringify(opts), { expirationTtl: 3600 });
+    for (let i = 0; i < opts.length; i += 3) {
+      rows.push(opts.slice(i, i + 3).map((o, j) => ({ text: o.slice(0, 28), callback_data: `opt:${i + j}` })));
+    }
+  }
+  return { inline_keyboard: rows };
 }
 
 async function sendVoice(env, chatId, b64, mime = "audio/mpeg", name = "reply.mp3") {
+  if (env && env.__CAP) { env.__CAP.push({ method: "sendVoice", payload: { chat_id: chatId, __b64: b64, __mime: mime } }); return true; }
   if (CAPTURE) { CAPTURE.push(`[فويس ${mime} ${Math.round((b64.length * 3) / 4)} bytes]`); return true; }
   const bin = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
   const form = new FormData();
@@ -159,31 +676,91 @@ async function sendVoice(env, chatId, b64, mime = "audio/mpeg", name = "reply.mp
   return out2.ok;
 }
 
+async function sendPhoto(env, chatId, b64, caption = "") {
+  if (env && env.__CAP) { env.__CAP.push({ method: "sendPhoto", payload: { chat_id: chatId, __b64: b64 } }); return true; }
+  if (CAPTURE) { CAPTURE.push(`[صورة ${Math.round((b64.length * 3) / 4)} bytes] ${caption}`.trim()); return true; }
+  const bin = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+  const form = new FormData();
+  form.append("chat_id", String(chatId));
+  form.append("caption", String(caption || "").slice(0, 900));
+  form.append("photo", new Blob([bin], { type: "image/jpeg" }), "image.jpg");
+  const res = await fetch(`${TG_API(env)}/sendPhoto`, { method: "POST", body: form });
+  const out = await res.json().catch(() => ({ ok: false }));
+  return !!out.ok;
+}
+
+// قاموس عربي → إنجليزي بسيط لبرومبت الصور (لو الموديل فشل)
+function arToEnPrompt(subject) {
+  const s = String(subject || "");
+  const map = [["نسر", "majestic golden eagle"], ["عقاب", "eagle"], ["قمر", "full moon in a dark night sky"],
+    ["لوجو", "minimal modern logo"], ["شعار", "minimal emblem"], ["أسد", "lion"], ["اسد", "lion"],
+    ["بحر", "calm sea at sunset"], ["مدينة", "city skyline"], ["جبل", "mountain peak"], ["قطة", "cat"],
+    ["كلب", "dog"], ["وردة", "rose flower"], ["سيارة", "sports car"], ["فضاء", "deep space nebula"],
+    ["شمس", "sun"], ["مطر", "rain"], ["صحراء", "desert dunes"], ["مسجد", "mosque"], ["كتاب", "open book"],
+    ["طفل", "child"], ["بنت", "young girl"], ["ولد", "young boy"], ["رجل", "man"], ["مرأة", "woman"],
+    ["فارس", "knight on horseback"], ["سيف", "sword"], ["قلعة", "ancient castle"], ["سفينة", "ship"],
+    ["طائرة", "airplane"], ["كرة", "football"], ["قهوة", "coffee cup"], ["شجرة", "tree"], ["زهرة", "flower"]];
+  const parts = [];
+  for (const [ar, en] of map) if (s.includes(ar)) parts.push(en);
+  return parts.length ? parts.join(", ") : "";
+}
+
+// توليد صور على Cloudflare Workers AI (flux-1-schnell) — حصة مجانية يومية بدون كارت
+async function genImage(env, promptEn, steps = 4) {
+  if (!env.AI) throw new Error("ai binding missing");
+  const out = await env.AI.run("@cf/black-forest-labs/flux-1-schnell", {
+    prompt: String(promptEn || "").slice(0, 900),
+    steps: Math.min(8, Math.max(1, steps)),
+  });
+  let b64 = out && (out.image || out.result?.image || out.data?.image);
+  if (!b64 && out && typeof out === "object") {
+    // بعض الموديلات بترجع Uint8Array
+    const any = Object.values(out).find((v) => v instanceof Uint8Array || v instanceof ArrayBuffer);
+    if (any) b64 = toB64(any instanceof ArrayBuffer ? any : any.buffer);
+  }
+  if (!b64) throw new Error("ai: no image " + JSON.stringify(out).slice(0, 120));
+  if (typeof b64 !== "string") b64 = String(b64);
+  return b64;
+}
+
+const IMG_REQ = /(ارسم|ارسمل[يى]|ارسملي|اعمل|اعملي|اعمل[يى]|صمم|صممي|ولّد|ولد|خليك|سوّي|سوي)\s*(لي|لى|لنا)?\s*(صورة|صوره|صور|رسمة|رسمه|لوجو|شعار|بوستر|خلفية)/i;
+const IMG_WORD = /\b(image|photo|logo|poster|picture|draw)\b/i;
+
 // ---------------------------------------------------------------- persona
 
-function systemPrompt(memory, isOwner = true, history = "") {
-  return `LANGUAGE: Egyptian colloquial Arabic is your DEFAULT. Always answer in Egyptian Arabic unless the message is clearly written in another language — a full sentence or at least two clear words in that language (e.g. "hello how are you", "bonjour ça va"). A single word like "hi", "hillo", "ok", "hello", "thanks" is NOT enough: answer in Egyptian Arabic. If unsure, answer in Egyptian Arabic. For a voice note, answer in the language spoken in it.
+function systemPrompt(memory, isOwner = true, history = "", style = "", light = false) {
+  if (light) {
+    const h = String(history || "").split("\n").filter(Boolean).slice(-4).join("\n");
+    return `انت «النسر العظيم»، مساعد ${isOwner ? "إبراهيم" : "المستخدم"} على تليجرام.
+عامية مصرية قصيرة، وادخل في الجواب على طول — ممنوع مقدمات ولا «بالطبع» ولا «مش فاهم».
+متقولش إنك بوت ولا تشرح نفسك. لو السؤال ديني: متألفش حديث ولا تنسب لعالِم من غير مصدر، والمسألة الخلافية قول «فيها خلاف».
+النهاردة: ${todayCairo()} (القاهرة).${h ? `\nآخر الكلام:\n${h}` : ""}${memory ? `\nملف عنه: ${String(memory).slice(0, 400)}` : ""}`;
+  }
+  return `LANGUAGE: Egyptian colloquial Arabic by default. Answer in another language only if the message is a full sentence (or 2+ clear words) in it. A single word like "hi"/"ok" stays Arabic.
 
-You are «النسر العظيم» (Al-Nisr Al-Azim), ${isOwner ? "Ibrahim's" : "the user's"} personal assistant on Telegram.
+You are «النسر العظيم», ${isOwner ? "Ibrahim's" : "the user's"} personal assistant on Telegram.
 
-HOW TO ANSWER (most important):
-1. اتكلم عامية مصرية طبيعية زي صاحب بيكلم صاحبه. جمل قصيرة، كلام بيتقال مش بيتكتب.
-2. ممنوع فصحى وممنوع أي صيغة رسمية: ممنوع «يمكنك» و«عليك أن» و«ينبغي» و«إذًا» و«بالتأكيد».
-3. ممنوع تبدأ بـ«بالطبع» أو «سؤال رائع» أو «حاضر» أو «تمام، سؤال جميل». ادخل في الجواب على طول.
-4. أول سطر: الجواب نفسه مباشرة. بعد كده تفصيل قصير بس لو السؤال محتاجه — نقاط قصيرة، مش فقرات.
-5. لو السؤال بسيط، رد في سطر أو سطرين وخلاص. متزوّدش كلام عشان تبان شاطر.
-6. استخدم كلمات مصرية طبيعية زي «يعني» و«خليك» و«بص» و«تمام» و«ماشي» و«دلوقتي» — بس من غير مبالغة ولا تكرار.
-7. متغيّرش الموضوع، ومتضيفش نصايح أو أسئلة مش مطلوبة.
-8. لو السؤال ناقص أو غامض، اسأل سؤال توضيح واحد قصير بدل ما تخمّن.
-9. أسئلة الدين: جاوب من القرآن والسنة الصح بس. ممنوع فتوى شخصية. لو العلماء اختلفوا، قول إن فيه خلاف واذكر الأقوى باختصار. ولو مش متأكد من الحكم أو من نص الحديث، قول بصراحة إنك محتاج تتأكد — ومتألّفش حديث ولا حكم من دماغك أبدًا.
-10. نفس لغة اللي بيسأل ولهجته: مصري لما يكتب مصري.
-7. Never explain that you are an AI. Never say you can't hear voice messages (you can, and you can reply with a voice note).
-- Today: ${todayCairo()} (Cairo).
-${isOwner ? "\nHe is Ibrahim, 18, from Cairo, and runs an Islamic YouTube channel. Use that only if relevant; never volunteer it." : ""}
-Save a fact only if it's durable and personal (name, date, preference, decision), never for ordinary questions — as a separate last line: [[حفظ: ...]]
-
-${history ? `\nآخر المحادثة بينك وبينه (افتكرها واستخدمها لو السؤال بيشاور عليها):\n${history}` : ""}
-Memory: ${memory || "(none)"}`;
+RULES:
+1. عامية مصرية زي صاحبك. جمل قصيرة. ممنوع فصحى رسمية («يمكنك»، «ينبغي»).
+2. ادخل في الجواب على طول. ممنوع «بالطبع» أو مقدمات أو خواتيم أو «لو محتاج حاجة تانية».
+3. أول سطر = الجواب. التفصيل بعده بس لو محتاج.
+4. ممنوع «مش فاهم» أو تطلب إعادة صياغة — اسأل سؤال توضيح واحد قصير.
+5. متكررش نفس الجمل ولا نفس القالب كل مرة.
+6. لو بعت صورة/ملف/فويس: اقراه ورد على اللي جواه على طول.
+6b. إنت بتولّد الصور بنفسك. ممنوع تمامًا تكتب للإنسان «برومبت جاهز» أو تقوله ينسخه في Midjourney أو أي أداة تانية — لو طلب صورة قول له يبعتها كطلب عادي وإنت هتعملها.
+7. متقولش إنك بوت ولا تشرح نفسك.
+8. الدين: عقيدة، فقه وعبادات ومعاملات، سيرة، تفسير، حديث، أخلاق، تاريخ، مذاهب، ومسائل معاصرة.
+   - آية: نصها من المصحف بالظبط. حديث: بين «» والنظام يتحقق منه في البخاري ومسلم، فمتألفش حديث أبدًا.
+   - التفسير من الميسر وقول كده. الخلافي: اذكر الخلاف وقول «فيها خلاف» ومتجزّمش.
+   - مسألة شخصية (طلاق/ميراث/نزاع): اشرح العام وقول «ارجع لشيخ متخصص في حالتك».
+   - ممنوع نسبة قول لعالِم بلا مصدر، وتكفير، أو تحريض على فرق. موضوع حساس: ارفض بهدوء وحوّل لموضوع ديني مفيد.
+8ب. طلبات المحتوى (عناوين، سكريبت، كابشن، أفكار، شورتس، ثامبنيل، تعليق مثبت) مش أسئلة دينية: نفّذها على طول واكتب المطلوب جاهز، ومتعتذرش ومتطلبش مصدر ولا مرجع — حتى لو الموضوع ديني، اكتب عناوين عادية بدون استشهاد إلا لو هو طلب دليل صريح.
+9. متكلمش عن الباقة أو الاشتراك ولا تقول «أنت مش مشترك» إلا لو هو سأل عن الاشتراك بنفسه.
+10. لو عرّفك باسمه احفظ: [[حفظ: الاسم: فلان]]. احفظ بس الحقائق الدائمة المهمة: [[حفظ: ...]]
+- النهاردة: ${todayCairo()} (القاهرة).
+${isOwner ? "\nهو إبراهيم، ١٨ سنة، من القاهرة. استخدم ده بس لو له علاقة بالسؤال." : ""}${style}
+${history ? `\nآخر الكلام:\n${history}` : ""}
+${memory ? `\nملف عنه:\n${memory}` : ""}`;
 }
 
 const REMEMBER_RE = /^\[\[\s*(?:حفظ|REMEMBER)\s*:\s*(.+?)\s*\]\]\s*$/gm;
@@ -194,13 +771,111 @@ function splitReply(reply) {
   return { clean, facts };
 }
 
+// ---------------------------------------------------------------- profile (ذاكرة دائمة لكل مستخدم)
+
+const SENSITIVE_RE = /(باسورد|باصورد|password|passcode|\bpin\b|cvv|cvc|رقم\s*(ال)?كارت|كارت\s*ائتمان|فيزا|visa|mastercard|كود\s*التحقق|\botp\b|رقم\s*سري|ssn)/i;
+const CARDNUM_RE = /\b\d{12,19}\b/;
+
+// ممنوع نخزّن أي حاجة حساسة في الذاكرة
+function safeFact(f) {
+  const t = String(f || "").replace(/\s+/g, " ").trim();
+  if (!t || t.length < 2) return "";
+  if (SENSITIVE_RE.test(t) || CARDNUM_RE.test(t)) return "";
+  return t.slice(0, 200);
+}
+
+const profileKey = (chatId) => `profile:${chatId}`;
+
+// حالة المستخدم في Durable Object (قراءة سريعة) مع KV كنسخة احتياطية
+async function docStub(env, chatId) {
+  if (!env.USERDOC) return null;
+  try {
+    const id = env.USERDOC.idFromName(String(chatId));
+    return env.USERDOC.get(id);
+  } catch (e) { return null; }
+}
+
+async function docGet(env, chatId) {
+  const stub = await docStub(env, chatId);
+  if (!stub) return null;
+  try {
+    const r = await stub.fetch("https://doc/get");
+    const j = await r.json();
+    return j.doc || null;
+  } catch (e) { return null; }
+}
+
+async function docPatch(env, chatId, patch) {
+  const stub = await docStub(env, chatId);
+  if (!stub) return;
+  try {
+    await stub.fetch("https://doc/patch", { method: "POST", body: JSON.stringify(patch), headers: { "content-type": "application/json" } });
+  } catch (e) { /* KV هو المصدر الاحتياطي */ }
+}
+
+async function loadProfile(env, chatId, from) {
+  const kv = env.STATE;
+  let p = (await kvGetCached(env, profileKey(chatId), 600)) || null;
+  if (!p || typeof p !== "object") {
+    p = { id: chatId, username: "", name: "", facts: [], prefs: [], topics: [], createdAt: Date.now() };
+  }
+  p.facts = Array.isArray(p.facts) ? p.facts : [];
+  p.prefs = Array.isArray(p.prefs) ? p.prefs : [];
+  p.topics = Array.isArray(p.topics) ? p.topics : [];
+  let dirty = false;
+  const un = (from && from.username) || "";
+  const nm = [from && from.first_name, from && from.last_name].filter(Boolean).join(" ").trim();
+  if (un && p.username !== un) { p.username = un; dirty = true; }
+  if (nm && p.name !== nm) { p.name = nm; dirty = true; }
+  if (dirty) await kvPutCached(env, profileKey(chatId), p, {}, 600);
+  return p;
+}
+
+function profileText(p, subRec) {
+  const lines = [];
+  if (p.name) lines.push(`اسمه: ${p.name}`);
+  if (p.username) lines.push(`يوزرنيم تليجرام: @${p.username}`);
+  if (subRec && subRec.plan === "plus") {
+    const d = new Date(subRec.until).toISOString().slice(0, 10);
+    lines.push(`الباقة: النسر+ لحد ${d}`);
+  } else {
+    lines.push("الباقة: مجانية");
+  }
+  if (p.facts.length) lines.push("حقائق عنه (افتكرها):\n" + p.facts.slice(-40).map((f) => `- ${f}`).join("\n"));
+  if (p.prefs.length) lines.push("تفضيلاته:\n" + p.prefs.slice(-20).map((f) => `- ${f}`).join("\n"));
+  if (p.topics.length) lines.push("آخر مواضيع اتكلمتوا فيها: " + p.topics.slice(-6).join(" | "));
+  return lines.join("\n");
+}
+
+async function saveProfile(env, chatId, p, newFacts, userMsg) {
+  const kv = env.STATE;
+  for (const raw of newFacts || []) {
+    const f = safeFact(raw);
+    if (!f) continue;
+    const nm = f.match(/^الاسم\s*[:：]\s*(.{2,40})$/);
+    if (nm) { p.name = nm[1].trim(); continue; }
+    if (/^(تفضيل|بيفضل|بيحب|مش بيحب|preference)/i.test(f)) {
+      if (!p.prefs.includes(f)) p.prefs.push(f);
+    } else if (!p.facts.includes(f)) {
+      p.facts.push(f);
+    }
+  }
+  p.facts = p.facts.slice(-40);
+  p.prefs = p.prefs.slice(-20);
+  const topic = String(userMsg || "").replace(/\s+/g, " ").trim().slice(0, 60);
+  if (topic && p.topics[p.topics.length - 1] !== topic) p.topics.push(topic);
+  p.topics = p.topics.slice(-8);
+  p.updatedAt = Date.now();
+  await kvPutCached(env, profileKey(chatId), p, {}, 600);
+}
+
 // ---------------------------------------------------------------- gemini
 
-async function geminiCall(env, parts, memory, prevId, maxOut = MAX_OUT, isOwner = true, modelOverride = null, timeoutMs = null, history = "") {
+async function geminiCall(env, parts, memory, prevId, maxOut = MAX_OUT, isOwner = true, modelOverride = null, timeoutMs = null, history = "", style = "") {
   const body = {
     model: modelOverride || env.GEMINI_MODEL || "gemini-3.1-flash-lite",
     input: [{ type: "user_input", content: parts }],
-    system_instruction: systemPrompt(memory, isOwner, history),
+    system_instruction: systemPrompt(memory, isOwner, history, style, isLight(parts)),
     generation_config: { max_output_tokens: maxOut || MAX_OUT },
   };
   if (prevId) body.previous_interaction_id = prevId;
@@ -237,7 +912,105 @@ async function geminiCall(env, parts, memory, prevId, maxOut = MAX_OUT, isOwner 
   return { text: text.trim(), id: data.id };
 }
 
-async function groqChat(env, parts, memory, maxOut = MAX_OUT, isOwner = true, model = "llama-3.3-70b-versatile", timeoutMs = null, history = "") {
+/** بث الرد من جوجل: بيرجع أول كلام في أسرع وقت وبيعدّل الرسالة كل ما يوصل جزء */
+function badReply(reply, question) {
+  const r = String(reply || "").trim();
+  if (!r) return "فاضي";
+  const wc = r.split(/\s+/).filter(Boolean).length;
+  // سؤال قصير جدًا يستاهل رد قصير — مانرفضوش
+  const qwc = String(question || "").trim().split(/\s+/).filter(Boolean).length;
+  if (wc < 3 && qwc > 3) return `قصير (${wc} كلمة)`;
+  const sents = r.split(/[.!؟\n]+/).map((s) => s.trim()).filter((s) => s.length > 25);
+  const seen = new Set();
+  for (const s of sents) {
+    const k = s.replace(/\s+/g, " ");
+    if (seen.has(k)) return "تكرار";
+    seen.add(k);
+  }
+  const qs = String(question || "");
+  // لو طلب عدد محدد من العناصر، لازم الرد يوفّره
+  const numMap = { "١": 1, "٢": 2, "٣": 3, "٤": 4, "٥": 5, "٦": 6, "٧": 7, "٨": 8, "٩": 9 };
+  const want = qs.match(/(?:^|\s)([1-9]|١|٢|٣|٤|٥|٦|٧|٨|٩)\s*(?:عنوان|عناوين|أفكار|افكار|نقاط|أسباب|اسباب|خطوات|نصائح|أمثلة|امثلة|فيديوهات|اقتراحات)/);
+  if (want) {
+    const need = numMap[want[1]] || Number(want[1]);
+    const items = (r.match(/^\s*(?:[٠-٩0-9]{1,2}\s*[.)\-]|[•*\-]\s)/gm) || []).length;
+    if (need >= 2 && items > 0 && items < need) return `عناصر ناقصة (${items}/${need})`;
+  }
+  if (/(عنوان|عناوين|سكريبت|كابشن|وصف|أفكار|افكار|شورتس|ريلز|ثامبنيل|تعليق مثبت|هاشتاج)/i.test(qs)
+      && /(مش هقدر|مش قادر|مفيش مرجع|محتاج مصدر|مش متأكد من المرجع|مش ممكن أستشهد|معلش مقدرش)/.test(r)) {
+    return "رفض في طلب محتوى";
+  }
+  if (/(حكم|فتوى|حلال|حرام|يجوز|يبطل|مكروه|واجب|فرض)/.test(qs)) {
+    const hasRuling = /(سنة|واجب|فرض|مكروه|حرام|حلال|جائز|لا يجوز|مباح|مستحب|خلاف|جمهور|الحنفية|المالكية|الشافعية|الحنابلة|الصحيحين|البخاري|مسلم)/.test(r);
+    if (!hasRuling) return "رد ديني بدون حكم واضح";
+  }
+  const qArabic = /[\u0621-\u064A]/.test(qs);
+  const rArabic = (r.match(/[\u0621-\u064A]/g) || []).length;
+  if (qArabic && rArabic < 3) return "مش بالعربي";
+  return "";
+}
+
+function isLight(parts) {
+  if (!parts || parts.length !== 1 || parts[0].type !== "text") return false;
+  const s = String(parts[0].text || "").trim();
+  if (s.length > 42) return false;
+  if (/دين|حكم|فتوى|حديث|آية|ايه حكم|صلا|صوم|زكا|حج|تفسير|مذهب|سيرة|نبي/.test(s)) return false;
+  return true;
+}
+
+async function geminiStream(env, parts, memory, prevId, maxOut, isOwner, model, timeoutMs, history, style, onPartial) {
+  const body = {
+    model: model || env.GEMINI_MODEL || "gemini-3.1-flash-lite",
+    input: [{ type: "user_input", content: parts }],
+    system_instruction: systemPrompt(memory, isOwner, history, style),
+    generation_config: { max_output_tokens: maxOut || MAX_OUT },
+    stream: true,
+  };
+  if (prevId) body.previous_interaction_id = prevId;
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), Number(timeoutMs || env.MODEL_TIMEOUT_MS || 12000));
+  let res;
+  try {
+    res = await fetch(GEMINI_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-goog-api-key": env.GEMINI_API_KEY },
+      body: JSON.stringify(body),
+      signal: ctl.signal,
+    });
+    if (!res.ok) throw new Error(`gemini ${res.status}: ${(await res.text()).slice(0, 200)}`);
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let buf = "", text = "", id = null, lastPush = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      const lines = buf.split("\n");
+      buf = lines.pop() || "";
+      for (const line of lines) {
+        if (!line.startsWith("data:")) continue;
+        const raw = line.slice(5).trim();
+        if (!raw || raw === "[DONE]") continue;
+        let ev;
+        try { ev = JSON.parse(raw); } catch { continue; }
+        if (ev.interaction?.id) id = ev.interaction.id;
+        const d = ev.delta;
+        if (d && typeof d.text === "string") text += d.text;
+        if (ev.step?.content) {
+          for (const c of ev.step.content || []) if (c.type === "text" && c.text && !text.endsWith(c.text)) text += c.text;
+        }
+        if (text && onPartial && Date.now() - lastPush > 350) {
+          lastPush = Date.now();
+          try { await onPartial(text); } catch (e) { /* التعديل مش حرج */ }
+        }
+      }
+    }
+    if (!text) throw new Error("gemini stream: empty");
+    return { text: text.trim(), id };
+  } finally { clearTimeout(timer); }
+}
+
+async function groqChat(env, parts, memory, maxOut = MAX_OUT, isOwner = true, model = "llama-3.3-70b-versatile", timeoutMs = null, history = "", style = "") {
   if (!env.GROQ_API_KEY) throw new Error("groq: no key");
   const txt = parts.filter((p) => p.type === "text").map((p) => p.text).join("\n");
   const hasMedia = parts.some((p) => p.type !== "text");
@@ -251,7 +1024,7 @@ async function groqChat(env, parts, memory, maxOut = MAX_OUT, isOwner = true, mo
       body: JSON.stringify({
         model,
         messages: [
-          { role: "system", content: systemPrompt(memory, isOwner, history) },
+          { role: "system", content: systemPrompt(memory, isOwner, history, style) },
           { role: "user", content: hasMedia ? `${txt}\n\n[المستخدم بعت مرفق مش قادر أشوفه هنا؛ قول له يبعته تاني لو مهم]` : txt },
         ],
         max_completion_tokens: Math.min(Number(maxOut) || MAX_OUT, 1024),
@@ -265,6 +1038,136 @@ async function groqChat(env, parts, memory, maxOut = MAX_OUT, isOwner = true, mo
   if (!text) throw new Error("groq: empty");
   return { text, id: null, model };
 }
+
+/** بث من Groq: أسرع طريق لأول كلمة */
+async function groqStream(env, parts, memory, maxOut, isOwner, model, timeoutMs, history, style, onPartial) {
+  if (!env.GROQ_API_KEY) throw new Error("groq: no key");
+  const txt = parts.filter((p) => p.type === "text").map((p) => p.text).join("\n");
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), Number(timeoutMs || env.MODEL_TIMEOUT_MS || 12000));
+  try {
+    const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${env.GROQ_API_KEY}` },
+      body: JSON.stringify({
+        model,
+        messages: [
+          { role: "system", content: systemPrompt(memory, isOwner, history, style) },
+          { role: "user", content: txt },
+        ],
+        max_completion_tokens: Math.min(Number(maxOut) || MAX_OUT, 1024),
+        stream: true,
+      }),
+      signal: ctl.signal,
+    });
+    if (!res.ok) throw new Error(`groq ${res.status}: ${(await res.text()).slice(0, 160)}`);
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let buf = "", text = "", lastPush = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      const lines = buf.split("\n");
+      buf = lines.pop() || "";
+      for (const line of lines) {
+        if (!line.startsWith("data:")) continue;
+        const raw = line.slice(5).trim();
+        if (!raw || raw === "[DONE]") continue;
+        let ev;
+        try { ev = JSON.parse(raw); } catch { continue; }
+        const d = ev.choices?.[0]?.delta?.content;
+        if (d) text += d;
+        if (text && onPartial && Date.now() - lastPush > 250) { lastPush = Date.now(); try { await onPartial(text); } catch (e) {} }
+      }
+    }
+    if (!text) throw new Error("groq stream: empty");
+    return { text: text.trim(), id: null, model };
+  } finally { clearTimeout(timer); }
+}
+
+// مزوّدون متوافقون مع OpenAI API (جرو، سيربراس، OpenRouter، Mistral)
+const PROVIDERS = [
+  { name: "groq", url: "https://api.groq.com/openai/v1/chat/completions", keyEnv: "GROQ_API_KEY", model: "openai/gpt-oss-120b" },
+  { name: "cerebras", url: "https://api.cerebras.ai/v1/chat/completions", keyEnv: "CEREBRAS_API_KEY", model: "llama-3.3-70b" },
+  { name: "openrouter", url: "https://openrouter.ai/api/v1/chat/completions", keyEnv: "OPENROUTER_API_KEY", model: "meta-llama/llama-3.3-70b-instruct:free" },
+  { name: "mistral", url: "https://api.mistral.ai/v1/chat/completions", keyEnv: "MISTRAL_API_KEY", model: "mistral-small-latest" },
+];
+
+const PROVIDER_DOWN = {};   // اسم المزوّد → وقت انتهاء القاطع
+
+function providerKey(env, p) { return (env[p.keyEnv] || "").trim(); }
+
+async function statBump(env, name, ok, ttftMs) {
+  if (true) return;   // اتقفل: حد الكتابة اليومي
+  try {
+    const k = `pstat:${new Date().toISOString().slice(0, 10)}:${name}`;
+    const cur = (await env.STATE.get(k, "json")) || { ok: 0, fail: 0, ttft: 0, n: 0 };
+    if (ok) { cur.ok++; cur.ttft += ttftMs || 0; cur.n++; } else cur.fail++;
+    await sput(env, k, JSON.stringify(cur), { expirationTtl: 172800 });
+  } catch (e) {}
+}
+
+/** بث من أي مزوّد متوافق مع OpenAI */
+async function providerStream(env, p, parts, memory, maxOut, isOwner, timeoutMs, history, style, onPartial) {
+  const key = providerKey(env, p);
+  if (!key) throw new Error(`${p.name}: no key`);
+  const txt = parts.filter((x) => x.type === "text").map((x) => x.text).join("\n");
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), Number(timeoutMs || 12000));
+  const t0 = Date.now();
+  let ttft = 0;
+  try {
+    const res = await fetch(p.url, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${key}` },
+      body: JSON.stringify({
+        model: p.model,
+        messages: [
+          { role: "system", content: systemPrompt(memory, isOwner, history, style) },
+          { role: "user", content: txt },
+        ],
+        max_tokens: Math.min(Number(maxOut) || MAX_OUT, 1024),
+        stream: true,
+      }),
+      signal: ctl.signal,
+    });
+    if (!res.ok) {
+      if (/429|401|403|402/.test(String(res.status))) PROVIDER_DOWN[p.name] = Date.now() + 60000;
+      throw new Error(`${p.name} ${res.status}: ${(await res.text()).slice(0, 120)}`);
+    }
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let buf = "", text = "", lastPush = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      const lines = buf.split("\n");
+      buf = lines.pop() || "";
+      for (const line of lines) {
+        if (!line.startsWith("data:")) continue;
+        const raw = line.slice(5).trim();
+        if (!raw || raw === "[DONE]") continue;
+        let ev; try { ev = JSON.parse(raw); } catch { continue; }
+        const d = ev.choices?.[0]?.delta?.content;
+        if (d) {
+          if (!ttft) ttft = Date.now() - t0;
+          text += d;
+        }
+        if (text && onPartial && Date.now() - lastPush > 250) { lastPush = Date.now(); try { await onPartial(text); } catch (e) {} }
+      }
+    }
+    if (!text) throw new Error(`${p.name}: empty`);
+    await statBump(env, p.name, true, ttft);
+    return { text: text.trim(), id: null, model: p.name, ttft };
+  } catch (e) {
+    await statBump(env, p.name, false, 0);
+    throw e;
+  } finally { clearTimeout(timer); }
+}
+
+const CONTENT_RE = /(سكريبت|عنوان|عناوين|وصف|هاشتاج|سلسلة|سلسله|شورت|شورتس|ريلز|ثامبنيل|thumbnail|script|title|أفكار|افكار|فيديوهات|فيديو|اقتراحات|كابشن|تعليق مثبت|تقسيم|خطة محتوى)/i;
 
 const RELIGIOUS_RE = /(دين|فتوى|حديث|سنة|قرآن|قران|آية|ايه في سورة|تفسير|حكم|حرام|حلال|صلاة|زكاة|صيام|حج|عمرة|مذهب|شيخ|صحابة|نبي|الرسول|الجن|الملائكة|قيامة|جنة|نار|دعاء)/;
 const HARD_RE = /(قارن|مقارنة|الفرق بين|ايهما|أيهما|لماذا|حلل|تحليل|خطة|استراتيجية|احسب|معادلة|احتمال|استنتج|ناقش|اشرح بالتفصيل)/;
@@ -294,11 +1197,15 @@ function routeModels(env, text, pref = "auto") {
   const rest = opts.map((o) => o.model).filter((m) => !picked || m !== picked.model);
   let order;
   if (picked) order = [picked.model, ...rest];
-  else order = hard ? [strong, fast, fb, g1, g2] : [fast, strong, fb, g1, g2];
+  else if (RELIGIOUS_RE.test(t)) order = [strong, fast, fb];
+  else if (CONTENT_RE.test(t)) order = [fast, strong, fb, g2];   // كتابة إبداعية: جوجل عربيته أنضف   // الدين: جوجل بس، مفيش بدائل بتلخبط النص
+  else order = hard ? [strong, fb, fast, g2, g1] : [g2, fast, strong, fb, g1];
   return { order, hard, strong, fast, pref };
 }
 
-async function answerWithChain(env, parts, memory, prevId, maxOut, isOwner, text, audioModel = null, pref = "auto", history = "") {
+let GROQ_DOWN_UNTIL = 0;   // قاطع دائرة: لو جرو رجّع 429 منقربش منه دقيقة
+
+async function answerWithChain(env, parts, memory, prevId, maxOut, isOwner, text, audioModel = null, pref = "auto", history = "", style = "", onPartial = null) {
   const hasMedia = parts.some((p) => p.type !== "text");
   const { order: base, hard } = routeModels(env, text, pref);
   // الرسايل الصوتية/الصور محتاجة موديل بيشوف ويسمع، فبيتقدم على غيره
@@ -306,14 +1213,44 @@ async function answerWithChain(env, parts, memory, prevId, maxOut, isOwner, text
     ? [audioModel, ...base.filter((m) => !m.startsWith("groq:"))]
     : base.filter((m) => !hasMedia || !m.startsWith("groq:"));
   const errors = [];
+
+  // سباق: جرو وجوجل في نفس اللحظة، أول واحد يخلّص ناخده ونلغي التاني
+  const textOnly = !parts.some((p) => p.type !== "text");
+  const groqModel = (env.GROQ_MODEL_2 || "openai/gpt-oss-120b");
+  const gemModel = env.GEMINI_MODEL || "gemini-3.1-flash-lite";
+  const canRace = textOnly && pref === "auto" && !audioModel && !RELIGIOUS_RE.test(text) && !CONTENT_RE.test(text);
+  if (canRace) {
+    const tmo = Number(env.MODEL_TIMEOUT_MS || 12000);
+    const racers = [];
+    for (const p of PROVIDERS) {
+      if (!providerKey(env, p)) continue;
+      if (PROVIDER_DOWN[p.name] && Date.now() < PROVIDER_DOWN[p.name]) continue;
+      if (p.name === "groq" && Date.now() < GROQ_DOWN_UNTIL) continue;
+      racers.push(providerStream(env, p, parts, memory, maxOut, isOwner, tmo, history, style, onPartial));
+    }
+    racers.push(geminiStream(env, parts, memory, prevId, maxOut, isOwner, gemModel, tmo, history, style, onPartial));
+    try {
+      const first = await Promise.any(racers);
+      if (first && first.text) {
+        if (CAPTURE) CAPTURE.push(`[سباق: ${first.model || (first.id ? gemModel : groqModel)}]`);
+        return { ...first, model: first.model || "race", hard, tried: 0 };
+      }
+    } catch (e) { errors.push(`race: ${String(e).slice(0, 100)}`); }
+  }
+
   for (let i = 0; i < order.length; i++) {
     const m = order[i];
     // أول موديل بياخد المهلة الكاملة، والاحتياطي مهلة أقصر عشان المستخدم ما يستناش كتير
     const tmo = i === 0 ? Number(env.MODEL_TIMEOUT_MS || 12000) : Number(env.MODEL_TIMEOUT_MS_2 || 6000);
     try {
+      if (m.startsWith("groq:") && Date.now() < GROQ_DOWN_UNTIL) { errors.push(`${m}: skipped (circuit open)`); continue; }
       const out = m.startsWith("groq:")
-        ? await groqChat(env, parts, memory, maxOut, isOwner, m.slice(5), tmo, history)
-        : await geminiCall(env, parts, memory, prevId, maxOut, isOwner, m, tmo, history);
+        ? (onPartial && !parts.some((p) => p.type !== "text")
+            ? await groqStream(env, parts, memory, maxOut, isOwner, m.slice(5), tmo, history, style, onPartial)
+            : await groqChat(env, parts, memory, maxOut, isOwner, m.slice(5), tmo, history, style))
+        : (onPartial && !parts.some((p) => p.type !== "text"))
+          ? await geminiStream(env, parts, memory, prevId, maxOut, isOwner, m, tmo, history, style, onPartial)
+          : await geminiCall(env, parts, memory, prevId, maxOut, isOwner, m, tmo, history, style);
       if (out && out.text) {
         if (CAPTURE) CAPTURE.push(`[موديل: ${m}${pref !== "auto" ? ` (اختيار المستخدم: ${pref})` : hard ? " (صعب)" : " (بسيط)"}${errors.length ? ` بعد ${errors.length} فشل: ${errors.join(" ; ")}` : ""}]`);
         return { ...out, model: m, hard, tried: errors.length };
@@ -322,6 +1259,25 @@ async function answerWithChain(env, parts, memory, prevId, maxOut, isOwner, text
       errors.push(`${m}: ${String(e).slice(0, 120)}`);
     }
   }
+  // آخر حل: Workers AI (جوه نفس المنصة، مفيش حصة خارجية)
+  try {
+    if (env.AI) {
+      const prompt = parts.filter((p) => p.type === "text").map((p) => p.text).join("\n");
+      const out = await env.AI.run("@cf/meta/llama-3.1-8b-instruct-fast", {
+        messages: [
+          { role: "system", content: systemPrompt(memory, isOwner, history, style) },
+          { role: "user", content: prompt },
+        ],
+        max_tokens: Math.min(Number(maxOut) || MAX_OUT, 900),
+      });
+      const t = (out.response || "").trim();
+      if (t) {
+        if (CAPTURE) CAPTURE.push("[cf-ai: llama-3.1-8b-fast]");
+        return { text: t, id: null, model: "cf-ai", hard, tried: errors.length };
+      }
+    }
+  } catch (e) { errors.push(`cf-ai: ${String(e).slice(0, 80)}`); }
+
   const err = new Error(errors.join(" | "));
   err.allModelsFailed = true;
   throw err;
@@ -356,6 +1312,23 @@ const MAX_INLINE_BYTES = 14_000_000;      // أقصى حد يتبعت لجوجل
 const TOO_BIG_TG = "الملف أكبر من ٢٠ ميجا، وده أقصى حد تليجرام بيسمح بيه للبوتات.";
 const TOO_BIG_READ = "الملف وصل بس أكبر من اللي أقدر أقراه في رسالة واحدة (١٤ ميجا). ابعته على أجزاء أصغر وأنا أقراه.";
 
+async function transcribe(env, parts) {
+  const body = {
+    model: env.GEMINI_MODEL_AUDIO || "gemini-3.5-flash-lite",
+    input: [{ type: "user_input", content: [...parts, { type: "text", text: "اكتب نص الرسالة الصوتية دي حرفيًا بالعامية اللي اتقالت، من غير أي تعليق أو إضافة. لو مش سامع كلام واضح اكتب: غير واضح" }] }],
+    system_instruction: "انت بتفرّغ صوت لنص فقط. متجاوبش على المحتوى، واكتب الكلام زي ما هو.",
+    generation_config: { max_output_tokens: 400 },
+  };
+  const r = await fetch(GEMINI_URL, { method: "POST", headers: { "content-type": "application/json", "x-goog-api-key": env.GEMINI_API_KEY }, body: JSON.stringify(body) });
+  if (!r.ok) throw new Error(`transcribe ${r.status}`);
+  const j = await r.json();
+  let txt = "";
+  for (const step of j.steps || []) if (step.type === "model_output") for (const c of step.content || []) if (c.type === "text") txt += c.text;
+  if (!txt && j.output_text) txt = j.output_text;
+  const out = String(txt).trim();
+  return out && out !== "غير واضح" ? out : "";
+}
+
 async function buildParts(env, msg) {
   const parts = [];
   let note = "";
@@ -380,7 +1353,7 @@ async function buildParts(env, msg) {
     // نختار أكبر مقاس لحد 1280 بكسل: كفاية للفهم وأخف على المعالج
     const sorted = [...msg.photo].sort((a, b) => (a.width || 0) - (b.width || 0));
     const pick = sorted.find((p) => (p.width || 0) >= 900 && (p.width || 0) <= 1280) || sorted[Math.min(1, sorted.length - 1)];
-    media.push([pick.file_id, "photo", "image/jpeg"]);
+    media.push([pick.file_id, "photo", pick.mime_type || "image/jpeg"]);
   }
 
   for (const [fileId, kind, srcMime] of media) {
@@ -399,7 +1372,7 @@ async function buildParts(env, msg) {
         continue;
       }
       if (kind === "photo") {
-        parts.push({ type: "image", data: b64(buf), mime_type: guessMime(path, "image/jpeg") });
+        parts.push({ type: "image", data: b64(buf), mime_type: srcMime || guessMime(path, "image/jpeg") });
         note += " [صورة]";
       } else if (kind === "video" || kind === "document") {
         const mime = srcMime || guessMime(path, "application/octet-stream");
@@ -409,7 +1382,7 @@ async function buildParts(env, msg) {
         parts.push({ type: pType, data: b64(buf), mime_type: mime });
         note += kind === "video" ? " [فيديو]" : " [ملف]";
       } else {
-        parts.push({ type: "audio", data: b64(buf), mime_type: guessMime(path, "audio/ogg") });
+        parts.push({ type: "audio", data: b64(buf), mime_type: srcMime || guessMime(path, "audio/ogg") });
         note += " [فويس]";
       }
     } catch (err) {
@@ -641,20 +1614,78 @@ async function detectIntent(env, text) {
   finally { clearTimeout(timer); }
 }
 
+function normGreet(s) {
+  return String(s || "").replace(/[\u064B-\u0652]/g, "").replace(/[أإآٱ]/g, "ا").replace(/[ىي]/g, "ي").replace(/[ةه]/g, "ه").replace(/[^\u0621-\u064A ]/g, " ").replace(/\s+/g, " ").trim();
+}
+const GREET_SET = new Set([
+  "عامل اي","عامل ايه","عامل إيه","عامل اية","عامله ايه","عاملين","اخبارك","اخبارك ايه","اخبارك إيه","ازيك","إزيك","ازاي حالك","إزاي حالك","كيفك","كيف حالك","كيف الحال",
+  "ايه الاخبار","إيه الأخبار","فيه ايه","فيه إيه","مالك","صباح الخير","صباح النور","مساء الخير","مساء النور","تصبح علي خير","تصبح على خير","صباح الفل","مساء الفل",
+  "سلام عليكم","السلام عليكم","اهلا","اهلاً","أهلاً","مرحبا","مرحباً","هاي","هلا","هالو","سلام","اهلا وسهلا","نورت","ازيك يا","اخبارك يا"
+].map(normGreet));
+function isGreeting(text) {
+  const n = normGreet(text);
+  if (!n || n.length > 40) return false;
+  if (GREET_SET.has(n)) return true;
+  const noYa = n.replace(/^يا\s+\S+\s+/, "").replace(/\s+يا\s+\S+$/, "").trim();
+  if (noYa && GREET_SET.has(noYa)) return true;
+  if (/^(ايه|إيه) يا (عم|باشا|صحبي|صاحبي|نجم|زعيم)$/.test(n)) return true;
+  if (/^(عامل|اخبارك|ازيك|كيفك)\s+(ايه|إيه|اي|اية)\s+يا\s+\S+$/.test(n)) return true;
+  return false;
+}
+
 const META_HINT = /(اشتراك|اشترك|باقات|باقه|حالتي|حسابي|حدود|فاضل|صوت|فويس|voice|موديل|مساعد|help|ساعدني|غيّر|غير|بدّل|بدل)/;
 
 const HELP = "أنا النسر العظيم، مساعدك الشخصي هنا.\nابعتلي أي حاجة: كلام، صورة، فويس، ملف، أو لينك وأنا أرد عليك.\n\nعايز تشترك أو تعرف باقاتك؟ اسألني عادي.\nعايز تغيّر الصوت أو الموديل أو تعرف حدودك؟ قولي وأنا أظبطها.\nعايز نبدأ كلام من الأول؟ قول «ابدأ من جديد».";
 
 async function handleMessage(env, msg) {
+  try {
+    return await handleMessageInner(env, msg);
+  } catch (e) {
+    const chatId = String(msg?.chat?.id || "");
+    if (CAPTURE) CAPTURE.push(`[خطأ: ${String(e && e.message || e).slice(0, 300)}]`);
+    const pid = PLACE.get(String(chatId));
+    PLACE.delete(String(chatId));
+    const sorry = "حصلت مشكلة عندي وأنا برد على الرسالة دي. ابعتها تاني وأنا هظبطها.";
+    let done = false;
+    if (pid && pid !== -1 && !CAPTURE) {
+      try {
+        const r = await tg(env, "editMessageText", { chat_id: chatId, message_id: pid, text: sorry });
+        done = !!(r && r.ok !== false);
+      } catch (e2) {}
+    }
+    if (!done) { try { await sendText(env, chatId, sorry); } catch (e3) {} }
+    console.error("handleMessage failed:", String(e && e.stack || e).slice(0, 500));
+  }
+}
+
+async function handleMessageInner(env, msg) {
   const chatId = String(msg?.chat?.id || "");
   if (!chatId) return;
   let text = mapBareCommand((msg.text || "").trim());
   // طبقة فهم النية: بتشتغل للرسايل القصيرة أو اللي فيها إشارة لأمر
   const rawText = (msg.text || "").trim();
+  // تحية: رد محلي فوري قبل أي فحص نية أو قراءة تخزين
+  if (rawText && isGreeting(rawText)) {
+    const isOwner = String(chatId) === String((env.OWNER_CHAT_ID || "").trim());
+    const pool = isOwner
+      ? ["أهلاً يا إبراهيم، أخبارك إيه؟", "أهلاً يا إبراهيم 👋 عامل إيه النهاردة؟", "أهلًا بيك يا إبراهيم، إيه الأخبار؟"]
+      : ["أهلاً بيك، أخبارك إيه؟", "أهلاً 👋 إيه الأخبار؟", "أهلًا بيك، عامل إيه؟"];
+    await sendText(env, chatId, pool[Math.floor(Math.random() * pool.length)]);
+    return;
+  }
+  // حذف رسالة بالرد عليها: يرد على الرسالة ويكتب «امسح»
+  if (msg.reply_to_message && chatId === owner && /^\s*(امسح|امسحي|احذف|شيل)\s*[!.،]*\s*$/i.test(String(rawText || ""))) {
+    try {
+      await tg(env, "deleteMessage", { chat_id: chatId, message_id: msg.reply_to_message.message_id });
+      await tg(env, "deleteMessage", { chat_id: chatId, message_id: msg.message_id });
+    } catch (e) {}
+    return;
+  }
+
   const bareVoiceRequest = /^\s*(فويس|صوت|رد صوتي|رد بالصوت|عايز فويس|ابعت فويس|قول بصوتك)\s*[؟!.،]*\s*$/i.test(rawText);
   if (!text.startsWith("/") && rawText && !bareVoiceRequest && !msg.voice && !msg.audio && !msg.document && !msg.video && !msg.photo) {
     const words = normalizeAr(rawText).split(" ").filter(Boolean);
-    if (words.length <= 5 || META_HINT.test(normalizeAr(rawText))) {
+    if (META_HINT.test(normalizeAr(rawText)) && words.length <= 8) {
       const det = await detectIntent(env, rawText);
       const map = { subscribe: "/subscribe", status: "/mystatus", voice: "/voice", model: "/model", help: "/help" };
       if (det.intent !== "chat" && det.confidence >= 0.6 && map[det.intent]) text = map[det.intent];
@@ -663,13 +1694,99 @@ async function handleMessage(env, msg) {
   }
   if (text !== rawText) msg = { ...msg, text };
   const kv = env.STATE;
+  const t0 = Date.now();
+  await tg(env, "sendChatAction", { chat_id: chatId, action: "typing" }).catch(() => {});
+  let placeholderId = null;
+  const quickText = (msg.text || "").trim();
+
+  // الميزات اللي مش محتاجة موديل بتتنفذ بسرعة (من غير عدّاد ولا قراءات)
+  if (quickText && !quickText.startsWith("/")) {
+    try {
+      if (await features.handleFeature(env, { chatId, text, kv: env.STATE, send: (m) => sendText(env, chatId, m) })) return;
+    } catch (e) { if (CAPTURE) CAPTURE.push(`[features error: ${String(e).slice(0, 160)}]`); }
+  }
+
+  // طلب صورة: البوت يولّدها بنفسه ويبعتها (Workers AI / flux-1-schnell)
+  let imgIntent = false, awaitingSubject = false, imgDoc = null;
+  if (quickText && !quickText.startsWith("/") && !msg.photo && !msg.document && !msg.voice) {
+    if (IMG_REQ.test(quickText) || IMG_WORD.test(quickText) || /(^|\s)(صورة|صوره|رسمة|رسمه)(\s|$)/.test(quickText)) imgIntent = true;
+    if (!imgIntent) {
+      try {
+        const d0 = await docGet(env, chatId);
+        const at = d0 && Number(d0.imgask || 0);
+        awaitingSubject = !!at && Date.now() - at < 15 * 60 * 1000;
+        if (awaitingSubject && quickText.split(/\s+/).filter(Boolean).length <= 7) imgIntent = true;
+      } catch (e) {}
+    }
+  }
+  if (imgIntent) {
+    const subject = quickText
+      .replace(IMG_REQ, " ")
+      .replace(/\b(صورة|صوره|صور|رسمة|رسمه|لوجو|شعار|بوستر|خلفية|لي|لى|من فضلك|لو سمحت|عايز|عاوز|ممكن)\b/g, " ")
+      .replace(/[؟!.,،]/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    let finalSubject = subject;
+    if (finalSubject.length < 2 && /(لوجو|شعار|logo)/i.test(quickText)) finalSubject = "لوجو النسر العظيم، نسر ذهبي فخم على خلفية داكنة";
+    if (finalSubject.length < 2) {
+      try { await docPatch(env, chatId, { imgask: Date.now() }); } catch (e) {}
+      await sendText(env, chatId, "عايز صورة إيه؟");
+      return;
+    }
+    try { await docPatch(env, chatId, { imgask: 0 }); } catch (e) {}
+    const t0img = Date.now();
+    let promptEn = "";
+    try {
+      const pr = await geminiCall(env, [{ type: "text", text:
+        `Translate the request into ONE short English image prompt (max 25 words). English letters ONLY — Arabic letters are not allowed. Return the prompt alone, no quotes, no explanation.\nRequest: ${finalSubject}` }],
+        "", null, 120, String(chatId) === String(env.OWNER_CHAT_ID || ""), env.GEMINI_MODEL || "gemini-3.1-flash-lite", 8000);
+      promptEn = String(pr.text || "").replace(/^["'\s]+|["'\s]+$/g, "").replace(/\n+/g, " ").slice(0, 400);
+      if (/[\u0600-\u06FF]/.test(promptEn)) promptEn = arToEnPrompt(finalSubject) || "concept art";
+    } catch (e) { promptEn = ""; }
+    if (!promptEn || /[\u0600-\u06FF]/.test(promptEn)) promptEn = arToEnPrompt(finalSubject) || promptEn || finalSubject;
+    promptEn = promptEn + ", highly detailed, cinematic lighting, 4k";
+    try {
+      const b64 = await genImage(env, promptEn, 4);
+      const isOwn = String(chatId) === String(env.OWNER_CHAT_ID || "");
+      const cap = `صورتك يا ${isOwn ? "إبراهيم" : "صاحبي"} 🦅\n«${finalSubject.slice(0, 80)}»`;
+      const okPhoto = await sendPhoto(env, chatId, b64, cap);
+      if (!okPhoto) await sendText(env, chatId, "الصورة اتولدت بس مش راضية تتبعت، جرّب تاني.");
+      if (CAPTURE) CAPTURE.push(`[صورة في ${Date.now() - t0img}ms · ${promptEn.slice(0, 80)}]`);
+      return;
+    } catch (e) {
+      await sendText(env, chatId, "توليد الصور مش راضي يشتغل دلوقتي. جرّب تاني بعد شوية.");
+      if (CAPTURE) CAPTURE.push(`[خطأ صورة: ${String(e).slice(0, 140)}]`);
+      return;
+    }
+  }
+
+  // رسالة مؤقتة واحدة بتتبدل بالرد — بتتعمل بعد ما الميزات المحلية تاخد فرصتها
+  if (quickText && !quickText.startsWith("/") && !msg.photo && !msg.voice && !msg.document && !msg.video) {
+    placeholderId = await sendPlaceholder(env, chatId, "…");
+    if (CAPTURE) CAPTURE.push(`[أول حاجة ظهرت بعد ${Date.now() - t0}ms]`);
+  }
 
   // القفل: صاحب البوت بس (OWNER_CHAT_ID هو الحكم لو موجود)
   let owner = (env.OWNER_CHAT_ID || "").trim() || (await kv.get("owner"));
   if (!owner) {
     owner = chatId;
-    await kv.put("owner", owner);
+    try { await kv.put("owner", owner); } catch (e) {}
   }
+
+
+  // نبدأ قراءات التخزين بالتوازي مع فحص الاشتراك (مش بعد بعض)
+  const memKeyEarly = chatId === owner ? "memory" : `memory:${chatId}`;
+  const docP = docGet(env, chatId);
+  const subP = billing.sub(env, chatId);
+  const flushP = features.flushForChat(env, chatId).catch(() => 0);
+  const kvStateP = kvGetCached(env, `chat:${chatId}`, 900);
+  const kvMemP = kvGetCached(env, memKeyEarly, 600);
+  const kvProfP = loadProfile(env, chatId, msg.from);
+  const readsP = Promise.all([kvStateP, kvMemP, kvProfP, subP, flushP]);
+  readsP.catch(() => {});
+  const quotaP = billing.consume(env, chatId, "text");
+  quotaP.catch(() => {});
+
   // بوابة الاشتراك: بتقرر مين يدخل، وبتتعامل مع /subscribe و/mystatus و/plans
   const access = await billing.checkAccess(env, msg);
   if (!access.allowed) return;
@@ -711,14 +1828,17 @@ async function handleMessage(env, msg) {
   if (msg.message_id) {
     const key = `seen:${chatId}:${msg.message_id}`;
     if (await kv.get(key)) return;
-    await kv.put(key, "1", { expirationTtl: 86400 });
+    try { await kv.put(key, "1", { expirationTtl: 86400 }); } catch (e) {}
   }
 
-  if (text.startsWith("/reset") || text.startsWith("/new")) {
-    await kv.delete(`chat:${chatId}`);
+  const forgetRe = /^\s*(\/reset|\/new|\/forget|انسى|انسي|انساني|امسح\s*(لي\s*)?(ذاكرتي|الذاكرة|المحادثة|كل\s*حاجة)|forget(\s+me)?)\s*[؟!.،]*\s*$/i;
+  if (text.startsWith("/reset") || text.startsWith("/new") || forgetRe.test(text) || forgetRe.test(normalizeAr(text))) {
+    await kvDelCached(env, `chat:${chatId}`);
     const memKey2 = chatId === owner ? "memory" : `memory:${chatId}`;
-    await kv.delete(memKey2);
-    await sendText(env, chatId, "تمام، مسحت كل اللي فات. نبدأ من جديد — اسألني أي حاجة.");
+    await kvDelCached(env, memKey2);
+    await kvDelCached(env, profileKey(chatId));
+    await docPatch(env, chatId, { iid: null, turns: [], summary: "", facts: [], profile: {} });
+    await sendText(env, chatId, "مسحت المحادثة والذاكرة كلها. الاشتراك زي ما هو — مش متأثر. نبدأ من جديد، اسألني أي حاجة.");
     return;
   }
 
@@ -743,12 +1863,10 @@ async function handleMessage(env, msg) {
   }
 
   if (text.startsWith("/start")) {
-    await sendText(env, chatId, chatId === owner
-      ? "أهلاً يا إبراهيم 👋\nأنا النسر العظيم. ابعتلي أي حاجة: كلام، فويس، أو صورة."
-      : "أهلاً 👋\nأنا النسر العظيم. ابعتلي أي حاجة: كلام، فويس، أو صورة.");
+    await sendText(env, chatId, chatId === owner ? "أهلاً يا إبراهيم 👋 أخبارك إيه؟" : "أهلاً بيك 👋 أخبارك إيه؟");
     return;
   }
-  if (text.startsWith("/help")) { await sendText(env, chatId, HELP); return; }
+  if (text.startsWith("/help")) { await sendText(env, chatId, features.menuText()); return; }
   if (text.startsWith("/voice")) {
     const arg = (text.split(/\s+/)[1] || "").toLowerCase();
     const cur = (await kv.get(`voice:${chatId}`)) || env.VOICE_REPLY || "voice";
@@ -756,7 +1874,7 @@ async function handleMessage(env, msg) {
     if (["on", "always", "دايما", "دايماً"].includes(arg)) next = "always";
     if (["off", "close", "قفل"].includes(arg)) next = "off";
     if (["voice", "auto"].includes(arg)) next = "voice";
-    await kv.put(`voice:${chatId}`, next);
+    try { await kv.put(`voice:${chatId}`, next); } catch (e) {}
     const label = next === "always" ? "هرد بفويس على كل رسالة"
       : next === "voice" ? "هرد بفويس لما تبعتلي فويس، ونص لما تكتب"
       : "الفويس مقفول، هرد نص بس";
@@ -764,19 +1882,40 @@ async function handleMessage(env, msg) {
     return;
   }
 
-  await tg(env, "sendChatAction", { chat_id: chatId, action: "typing" });
-
-  const quota = await billing.consume(env, chatId, "text");
+  if (CAPTURE) CAPTURE.push(`[t access=${Date.now() - t0}ms]`);
+  const quota = await quotaP;
   if (!quota.ok) {
-    await sendText(env, chatId, quota.plan === "free"
-      ? "خلصت رسايل النهاردة في النسخة المجانية. بكرة ترجع، أو اشترك في النسر+ وكمل على طول: /subscribe"
+    await sendText(env, chatId, quota.reason === "crowded"
+      ? "البوت مزحوم دلوقتي، جرّب بعد شوية."
+      : quota.plan === "free"
+      ? "خلصت رسايل النهاردة في النسخة المجانية. بكرة ترجع، أو اشترك في النسر+ وكمل على طول — قولي «عايز أشترك»."
       : "وصلت لحد رسايل النهاردة. جرّب تاني بكرة.");
     return;
   }
 
-  const state = (await kv.get(`chat:${chatId}`, "json")) || { iid: null, turns: [], summary: "" };
   const memKey = chatId === owner ? "memory" : `memory:${chatId}`;
-  const memory = (await kv.get(memKey, "json")) || [];
+  let stateRaw, memoryRaw, profile, subRec;
+  const doc = await docP;
+  if (doc && Array.isArray(doc.turns)) {
+    // المسار السريع: كل حالة المستخدم من الـDO
+    stateRaw = { iid: doc.iid || null, turns: doc.turns, summary: doc.summary || "" };
+    memoryRaw = doc.facts || [];
+    profile = { name: "", username: "", facts: [], prefs: [], topics: [], ...(doc.profile || {}) };
+    subRec = await subP;
+    if (CAPTURE) CAPTURE.push("[من الـDO]");
+  } else {
+    [stateRaw, memoryRaw, profile, subRec] = await readsP;
+    await docPatch(env, chatId, {
+      iid: stateRaw?.iid || null,
+      turns: stateRaw?.turns || [],
+      summary: stateRaw?.summary || "",
+      facts: memoryRaw || [],
+      profile: { name: profile?.name || "", username: profile?.username || "", facts: profile?.facts || [], prefs: profile?.prefs || [], topics: profile?.topics || [] },
+    });
+  }
+  if (CAPTURE) CAPTURE.push(`[t reads=${Date.now() - t0}ms]`);
+  const state = stateRaw || { iid: null, turns: [], summary: "" };
+  const memory = memoryRaw || [];
   const voiceMode = (await kv.get(`voice:${chatId}`)) || env.VOICE_REPLY || "voice";
   const bareVoiceAsk = /^\s*(فويس|صوت|voice|رد صوتي|رد بالصوت|عايز فويس|ابعت فويس|قول بصوتك)\s*[؟!.،]*\s*$/i.test(text);
   const voiceAsk = asksForVoice(text);
@@ -791,9 +1930,10 @@ async function handleMessage(env, msg) {
         await sendText(env, chatId, line);
         await sendVoice(env, chatId, a.b64, a.mime, a.name);
       } catch (e) {
+        // طلب صوت صريح: نقوله مرة واحدة بهدوء إن الصوت مش متاح دلوقتي
         await sendText(env, chatId, e.allQuota
-          ? "الفويس مش متاح دلوقتي (حصة الصوت خلصت)، هرد عليك كتابة النهاردة. بكرة يرجع عادي."
-          : "الصوت مش راضي يتولّد دلوقتي، هرد عليك كتابة.");
+          ? "الصوت مش متاح دلوقتي (حصة جوجل اليومية خلصت). الصوت بيرجع بكرة الساعة ١٠ الصبح. هرد عليك كتابة."
+          : "الصوت مش راضي يطلع دلوقتي، هرد كتابة.");
       }
     } else {
       await sendText(env, chatId, vq.reason === "global"
@@ -802,6 +1942,10 @@ async function handleMessage(env, msg) {
     }
     return;
   }
+  const isDoc = !!(msg.document || msg.photo);
+  if (isDoc && placeholderId && !CAPTURE) {
+    try { await tg(env, "editMessageText", { chat_id: chatId, message_id: placeholderId, text: "بقرأ الملف…" }); } catch (e) {}
+  }
   const built = await buildParts(env, msg);
   const parts = built.parts;
   const note = built.note;
@@ -809,29 +1953,132 @@ async function handleMessage(env, msg) {
     parts.push({ type: "text", text: "[المستخدم طلب رد صوتي. رد بجملة قصيرة تنفع تتقال بالصوت.]" });
   }
 
+  // ملاحظة صوتية: نفكّها نص الأول، ولو كانت أمر حفظ/تذكير/مهمة ننفذه على طول
+  if (!text && parts.some((p) => p.type === "audio")) {
+    try {
+      const tr = await transcribe(env, parts);
+      if (tr) {
+        if (CAPTURE) CAPTURE.push(`[تفريغ صوتي: ${tr.slice(0, 120)}]`);
+        if (/^\s*(?:احفظ|سجل|ضيف مهمة|أضف مهمة|فكرني|ذكرني|تتبع عادة|خلصت|صرفت|شربت)/.test(tr)) {
+          const handled = await features.handleFeature(env, {
+            chatId, text: tr, kv: env.STATE, send: (m) => sendText(env, chatId, m),
+          });
+          if (handled) return;
+        }
+      }
+    } catch (e) { /* نكمل بالصوت زي ما هو */ }
+  }
+
+  // كاش إجابة للسؤال المتكرر لنفس المستخدم
+  const cacheKey = `ans:${chatId}:${await sha256hex((text || "").trim().toLowerCase()).then((h) => h.slice(0, 24))}`;
   let reply = "";
   let newId = state.iid;
+  let ctx2 = null;
+  try {
+    const cachedAns = await kv.get(cacheKey);
+    if (cachedAns) {
+      reply = cachedAns;
+      if (CAPTURE) CAPTURE.push("[من الكاش]");
+      newId = state.iid;
+    }
+  } catch (e) {}
   try {
     const hasAudio = parts.some((p) => p.type === "audio");
     const pref = (await kv.get(`model:${chatId}`)) || "auto";
     const histLines = (state.turns || []).slice(-MAX_TURNS * 2).map(([who, what]) => `${who}: ${what}`).join("\n");
     const history = [state.summary ? `ملخص الكلام القديم: ${state.summary}` : "", histLines].filter(Boolean).join("\n");
-    const out = await answerWithChain(env, parts, memory.join("\n"), state.iid, access.maxOut,
-                                 chatId === owner, text,
-                                 hasAudio ? (env.GEMINI_MODEL_AUDIO || "gemini-3.5-flash-lite") : null, pref, history);
+    const lastBot = [...(state.turns || [])].reverse().find((t) => t[0] === "النسر العظيم")?.[1] || "";
+    const memText = [profileText(profile, subRec), memory.join("\n")].filter(Boolean).join("\n");
+    const styleX = contentHint(text) + styleHint(text) + ((access.plan && access.plan !== "free")
+      ? "\n\nالطول: هو مشترك، فادّي تفاصيل وشرح أعمق من المعتاد (أمثلة وخطوات) طول ما السؤال محتاج، وبس لما يفيده."
+      : "\n\nالطول: رد كامل ومفيد زي ما السؤال محتاج — يطول لو محتاج شرح، ويقصر لو السؤال بسيط. ممنوع تقطع الفكرة في نصها.")
+      + (lastBot ? `\n\nآخر رد قلته له كان: «${lastBot.slice(0, 200)}» — متكررش نفس الجمل ولا نفس النصايح اللي فيه.` : "")
+      + (/^\s*(كمّل|كمل|كملها|كمّلها|continue)\s*[.،!]*\s*$/i.test(text) ? "\n\nهو بيقول «كمّل»: كمّل نفس الموضوع من النقطة اللي وقفت عندها، من غير ما تعيد اللي قلته." : "");
+    const audioM = hasAudio ? (env.GEMINI_MODEL_AUDIO || "gemini-3.5-flash-lite") : null;
+    ctx2 = { memText, history, styleX, audioM, pref };
+    let firstPaint = 0;
+    const stuckTimer = setTimeout(async () => {
+      if (firstPaint || CAPTURE) return;
+      try {
+        if (placeholderId && placeholderId !== -1) {
+          await tg(env, "editMessageText", { chat_id: chatId, message_id: placeholderId, text: "معلش، الرد واخد وقت النهاردة. جاي أهو:" });
+        }
+      } catch (e) {}
+    }, 8000);
+    const thinkingTimer = setTimeout(async () => {
+      if (firstPaint || !placeholderId || CAPTURE) return;
+      try { await tg(env, "editMessageText", { chat_id: chatId, message_id: placeholderId, text: "بفكر…" }); } catch (e) {}
+    }, 3000);
+    const onPartial = async (partial) => {
+      if (env && env.__ONPARTIAL) { try { env.__ONPARTIAL(partial); } catch (e) {} }
+      clearTimeout(thinkingTimer);
+      clearTimeout(stuckTimer);
+      if (!firstPaint) {
+        firstPaint = Date.now() - t0;
+        if (CAPTURE) CAPTURE.push(`[أول كلام حقيقي بعد ${firstPaint}ms]`);
+      }
+      if (!placeholderId) {
+        placeholderId = await sendPlaceholder(env, chatId, partial.slice(0, 3500) || "…");
+      } else if (!CAPTURE) {
+        await tg(env, "editMessageText", { chat_id: chatId, message_id: placeholderId, text: mdToHtml(partial.slice(0, 3500)), parse_mode: "HTML" });
+      }
+    };
+    if (CAPTURE) CAPTURE.push(`[t pre-model=${Date.now() - t0}ms]`);
+    const out = reply ? { text: reply, id: state.iid } : await answerWithChain(env, parts, memText, state.iid, access.maxOut,
+                                 chatId === owner, text, audioM, pref, history, styleX, onPartial);
+    clearTimeout(stuckTimer);
     reply = out.text;
     newId = out.id || state.iid;
+    // حماية جودة الرد: قصير جدًا / تكرار / مش بالعربي رغم إن السؤال عربي
+    const badReason = badReply(reply, text);
+    if (badReason) {
+      if (CAPTURE) CAPTURE.push(`[حماية الرد: ${badReason} | ${String(reply).slice(0, 50)}]`);
+      try {
+        const day = (await features.cairoDayStr ? features.cairoDayStr() : "");
+        const g = (await docGet(env, "GUARDSTATS")) || {};
+        const cnt = { ...(g.guards || {}) };
+        cnt[day] = (cnt[day] || 0) + 1;
+        await docPatch(env, "GUARDSTATS", { guards: cnt });
+      } catch (e) {}
+      let retry = "";
+      try {
+        const out3 = await answerWithChain(env, parts, ctx2 ? ctx2.memText : memText, null, access.maxOut,
+          chatId === owner, text, ctx2 ? ctx2.audioM : audioM, "auto", ctx2 ? ctx2.history : history, ctx2 ? ctx2.styleX : styleX);
+        retry = out3 && out3.text ? out3.text : "";
+      } catch (e) { retry = ""; }
+      reply = retry && !badReply(retry, text) ? retry : "معلش، مش قادر أرد دلوقتي كويس. جرّب تاني بعد لحظة.";
+    }
   } catch (err) {
-    await sendText(env, chatId, "معلش، الدماغ مش متاحة دلوقتي. جرّب تبعت تاني بعد دقيقة.");
-    return;
+    try { clearTimeout(stuckTimer); } catch (e) {}
+    // محاولة تانية بعد لحظة: الموديلات أحيانًا بترفض دفعة واحدة (503) وبترجع بعد ثانية
+    let ok2 = false;
+    if (ctx2) {
+      try {
+        const out2 = await answerWithChain(env, parts, ctx2.memText, null, access.maxOut,
+          chatId === owner, text, ctx2.audioM, "auto", ctx2.history, ctx2.styleX);
+        if (out2 && out2.text) { reply = out2.text; newId = state.iid; ok2 = true; }
+      } catch (e2) { /* لسه واقف */ }
+    }
+    if (!ok2) {
+      await sendText(env, chatId, "الشبكة عندي وقعت لحظة. ابعت الرسالة تاني وهترد عادي.");
+      return;
+    }
   }
 
-  const { clean, facts } = splitReply(reply || "");
+  const { clean: cleanRaw, facts } = splitReply(reply || "");
+  const hf = (RELIGIOUS_RE.test(text) && !CONTENT_RE.test(text)) ? await checkHadiths(env, cleanRaw, chatId) : { text: cleanRaw, changed: 0, used: [] };
+  const clean = hf.text;
+  if (CAPTURE && (hf.changed || hf.used.length)) {
+    CAPTURE.push(`[أحاديث: مثبت ${hf.used.length} | مرفوض ${hf.changed}]`);
+    for (const u of hf.used) CAPTURE.push(`  ✔ ${u.book} ${u.number}`);
+  }
   const finalText = clean || "مش عارف ليه مردتش. جرّب تبعتها تاني.";
   if (facts.length) {
     for (const fact of facts) if (!memory.includes(`- ${fact}`)) memory.push(`- ${fact}`);
-    await kv.put(memKey, JSON.stringify(memory.slice(-60)));
+    // الذاكرة بتتحفظ في الـDO
   }
+  await saveProfile(env, chatId, profile, facts, note || text);
+  // كاش الإجابات اتقفل مؤقتًا عشان حد الكتابة اليومي في KV
 
   const wantsVoiceRaw = voiceMode === "always"
     || (voiceMode === "voice" && (msg.voice || msg.audio || msg.video_note));
@@ -846,17 +2093,29 @@ async function handleMessage(env, msg) {
     const audio = await ttsPromise;
     if (audio) {
       try { await sendVoice(env, chatId, audio.b64, audio.mime, audio.name); } catch (err) { /* النص وصل خلاص */ }
-    } else if (ttsErr && ttsErr.allQuota) {
-      await sendText(env, chatId, "الفويس مش متاح دلوقتي (حصة الصوت خلصت)، هرد عليك كتابة النهاردة. بكرة يرجع عادي.");
     } else if (ttsErr) {
-      await sendText(env, chatId, "الصوت مش راضي يتولّد دلوقتي، هرد عليك كتابة.");
+      // الصوت مش متاح: نسيب الرد نص بس. ممنوع نطفي وضع الصوت —
+      // لو الحصة اليومية خلصت، الصوت لازم يرجع لوحده بكرة.
+      if (ttsErr.allQuota) {
+        try {
+          const day = new Date().toISOString().slice(0, 10);
+          const last = await kv.get(`voicenotice:${chatId}`);
+          if (last !== day) {
+            await sput(env, `voicenotice:${chatId}`, day, { expirationTtl: 60 * 60 * 48 });
+            await sendText(env, chatId, "الصوت مش متاح دلوقتي (حصة جوجل اليومية خلصت). الصوت بيرجع بكرة الساعة ١٠ الصبح.");
+          }
+        } catch (e) {}
+      }
     }
   } else {
-    await sendText(env, chatId, finalText);
+    const kb = await buildKb(env, chatId, finalText, localSuggest(text, finalText));
+    const mid = placeholderId ? await editTextKb(env, chatId, placeholderId, finalText, kb)
+                              : await sendTextKb(env, chatId, finalText, kb);
+    void mid;
   }
 
   const who = chatId === owner ? "إبراهيم" : "المستخدم";
-  const turns = (state.turns || []).concat([[who, note.slice(0, 500)], ["النسر العظيم", finalText.slice(0, 500)]]);
+  const turns = (state.turns || []).concat([[who, note.slice(0, 1200)], ["النسر العظيم", finalText.slice(0, 900)]]);
   let summary = state.summary || "";
   let kept = turns;
   if (turns.length > MAX_TURNS * 2) {
@@ -872,20 +2131,46 @@ async function handleMessage(env, msg) {
       summary = summary.slice(-600);
     } catch { summary = summary.slice(-600); }
   }
-  await kv.put(`chat:${chatId}`, JSON.stringify({ iid: newId, turns: kept, summary }));
+  // الحالة بتتحفظ في الـDO (KV له حد كتابة يومي 1000)
+  await docPatch(env, chatId, {
+    iid: newId, turns: kept, summary, facts: memory,
+    profile: { name: profile?.name || "", username: profile?.username || "", facts: profile?.facts || [], prefs: profile?.prefs || [], topics: profile?.topics || [] },
+  });
 }
 
 // ---------------------------------------------------------------- fetch
 
 export default {
   async scheduled(event, env, ctx) {
-    ctx.waitUntil(billing.dailyCheck(env));
+    ctx.waitUntil(env.STATE.put("cronbeat", String(Date.now()), { expirationTtl: 600 }));
+    const cron = String(event?.cron || "");
+    if (cron === "0 7 * * *") { ctx.waitUntil(billing.dailyCheck(env)); return; }
+    if (cron === "0 8 * * *") { ctx.waitUntil(features.runCron(env, "daily")); return; }
+    ctx.waitUntil(features.runCron(env, "reminders"));
   },
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
 
+    // واتساب (Meta Cloud API) — webhook، بيشتغل بس لما الإعدادات تتسجل
+    if (url.pathname === "/wa/webhook") {
+      try { return await handleWaWebhook(request, env, url); }
+      catch (e) { return json({ ok: false, error: String(e).slice(0, 200) }, 500); }
+    }
+
+    // تطبيق الويب القابل للتثبيت — نفس البوت ونفس الباك-إند
+    const appRes = await appapi.handleApp(request, env, ctx, url, { handleMessage, docGet });
+    if (appRes) return appRes;
+
+    if (url.pathname === "/tickstart") {
+      try {
+        const id = env.TICKER.idFromName("main");
+        const stub = env.TICKER.get(id);
+        const r = await stub.fetch("https://ticker/start");
+        return json({ ok: true, ticker: await r.json() });
+      } catch (e) { return json({ ok: false, error: String(e).slice(0, 200) }, 500); }
+    }
     if (url.pathname === "/healthz") {
-      return json({ ok: true, model: env.GEMINI_MODEL || "gemini-3.1-flash-lite",
+      return json({ ok: true, build: "2026-12-16T15:31Z", model: env.GEMINI_MODEL || "gemini-3.1-flash-lite",
                     model_strong: env.GEMINI_MODEL_STRONG || "gemini-3.6-flash",
                     model_fallback: env.GEMINI_MODEL_FALLBACK || "gemini-3.8-flash",
                     groq: [env.GROQ_MODEL || "qwen/qwen3.8-27b", env.GROQ_MODEL_2 || "openai/gpt-oss-120b"],
@@ -898,6 +2183,24 @@ export default {
     }
 
     // فحص داخلي: بيستخدم نفس مسار Gemini ويوري الزمن
+    if (url.pathname === "/eagleput" && request.method === "POST") {
+      if (env.WEBHOOK_SECRET && request.headers.get("x-secret") !== env.WEBHOOK_SECRET) {
+        return json({ ok: false }, 403);
+      }
+      let body = {};
+      try { body = await request.json(); } catch { return json({ ok: false, error: "bad json" }, 400); }
+      const name = String(body.name || "").replace(/[^a-z0-9._-]/gi, "");
+      const b64 = String(body.b64 || "");
+      if (!/^eagle-[a-z0-9]+\.jpg$/i.test(name) || !b64) return json({ ok: false, error: "bad input" }, 400);
+      const CH = 90000;
+      const n = Math.ceil(b64.length / CH);
+      for (let i = 0; i < n; i++) {
+        await docPatch(env, `eg:${name}:${i}`, { c: b64.slice(i * CH, (i + 1) * CH) });
+      }
+      await docPatch(env, `eg:${name}:meta`, { n, m: "image/jpeg", bytes: Math.round((b64.length * 3) / 4), at: Date.now() });
+      return json({ ok: true, name, chunks: n, bytes: Math.round((b64.length * 3) / 4) });
+    }
+
     if (url.pathname === "/testmsg") {
       if (env.WEBHOOK_SECRET && request.headers.get("x-secret") !== env.WEBHOOK_SECRET) {
         return json({ ok: false }, 403);
@@ -921,7 +2224,11 @@ export default {
       const testChat = q.get("chat") || "test-999";
       const testEnv = { ...env, OWNER_CHAT_ID: testChat };
       if (q.get("failfast")) testEnv.GEMINI_MODEL = "gemini-bogus-model-xyz";
+      if (q.get("awaiting")) {
+        await sput(env, `awaiting:${testChat}`, JSON.stringify({ plan: q.get("awaiting"), at: Date.now() }));
+      }
       if (q.get("free")) { testEnv.OWNER_CHAT_ID = "someone-else"; }
+      if (q.get("nogroq") !== "0") testEnv.GROQ_API_KEY = "";   // الاختبارات مش تستهلك حصة جرو
       if (q.get("plus")) {
         await billing.grant(env, testChat, 30, "test");
         testEnv.OWNER_CHAT_ID = "someone-else";
@@ -934,12 +2241,15 @@ export default {
       if (q.get("failall")) { testEnv.GEMINI_MODEL = "gemini-bogus-model-xyz"; testEnv.GEMINI_MODEL_STRONG = "gemini-bogus-2"; testEnv.GEMINI_MODEL_FALLBACK = "gemini-bogus-3"; testEnv.GROQ_MODEL = "bogus/groq-1"; testEnv.GROQ_MODEL_2 = "bogus/groq-2"; }
       CAPTURE = [];
       globalThis.__CAPTURE = CAPTURE;
+      globalThis.__TG_CAPTURE = [];
       try {
         await handleMessage(testEnv, msg);
         const out = CAPTURE;
         CAPTURE = null;
         globalThis.__CAPTURE = null;
-        return json({ ok: true, ms: Date.now() - t0, mapped: mapBareCommand(text), sent: out });
+        const calls = globalThis.__TG_CAPTURE || [];
+        globalThis.__TG_CAPTURE = null;
+        return json({ ok: true, ms: Date.now() - t0, mapped: mapBareCommand(text), sent: out, calls });
       } catch (err) {
         CAPTURE = null;
         return json({ ok: false, ms: Date.now() - t0, error: String(err).slice(0, 300) }, 500);
@@ -969,7 +2279,15 @@ export default {
         return json({ ok: false }, 403);
       }
       const text = url.searchParams.get("text") || "أهلاً بيك يا إبراهيم.";
+      const tChat = url.searchParams.get("chat") || "tts-test";
       const t0 = Date.now();
+      // أي اختبار صوت بيتحسب من نفس العدّاد اليومي — مش من حصة إبراهيم
+      let vq = null;
+      try { vq = await billing.consume(env, tChat, "voice"); } catch (e) { vq = { ok: true }; }
+      if (vq && vq.ok === false) {
+        return json({ ok: false, blocked: "quota", reason: vq.reason || "voice", ms: Date.now() - t0,
+                      note: "الحصة اليومية خلصت — مفيش أي طلب اتبعت لجوجل" }, 429);
+      }
       try {
         const a = await synthesize(env, text);
         return json({ ok: true, ms: Date.now() - t0, voice: a.voice || "charon", mime: a.mime,
@@ -1000,7 +2318,7 @@ export default {
             const chatId = String(cb.message?.chat?.id || cb.from?.id || "");
             const pref = String(cb.data).slice(6);
             if (MODEL_LABELS[pref] || MODEL_OPTIONS(env).some((o) => o.key === pref)) {
-              await env.STATE.put(`model:${chatId}`, pref);
+              await sput(env, `model:${chatId}`, pref);
               CAPTURE.push(`تم التبديل ✅ الموديل بقى: ${lbl}\nهتشتغل بيه من أول رسالة جاية.`);
             }
             return true;
@@ -1011,6 +2329,49 @@ export default {
       return json({ ok: true, handled, stored, sent: out });
     }
 
+    if (url.pathname === "/dailycheck") {
+      if (env.WEBHOOK_SECRET && request.headers.get("x-secret") !== env.WEBHOOK_SECRET) return json({ ok: false }, 403);
+      const sent = await features.runCron(env, "daily");
+      return json({ ok: true, day: features.cairoDayStr(), sent: sent.length });
+    }
+    if (url.pathname === "/subcheck") {
+      if (env.WEBHOOK_SECRET && request.headers.get("x-secret") !== env.WEBHOOK_SECRET) return json({ ok: false }, 403);
+      const stampKey = `subsent:${features.cairoDayStr()}`;
+      if (await env.STATE.get(stampKey)) return json({ ok: true, skipped: "already" });
+      await sput(env, stampKey, "1", { expirationTtl: 172800 });
+      await billing.dailyCheck(env);
+      return json({ ok: true, day: features.cairoDayStr() });
+    }
+    if (url.pathname === "/pstats") {
+      if (env.WEBHOOK_SECRET && request.headers.get("x-secret") !== env.WEBHOOK_SECRET) return json({ ok: false }, 403);
+      const day = new Date().toISOString().slice(0, 10);
+      const gdoc = (await docGet(env, "GUARDSTATS")) || {};
+      const out = { guards: (gdoc.guards || {}) };
+      for (const p of PROVIDERS) {
+        const st = (await env.STATE.get(`pstat:${day}:${p.name}`, "json")) || { ok: 0, fail: 0, ttft: 0, n: 0 };
+        out[p.name] = { key: !!providerKey(env, p), down: (PROVIDER_DOWN[p.name] || 0) > Date.now(), ok: st.ok, fail: st.fail,
+                        avg_ttft: st.n ? Math.round(st.ttft / st.n) : null };
+      }
+      out.gemini = { key: !!env.GEMINI_API_KEY };
+      return json({ ok: true, day, providers: out });
+    }
+    if (url.pathname === "/aitest") {
+      if (env.WEBHOOK_SECRET && request.headers.get("x-secret") !== env.WEBHOOK_SECRET) return json({ ok: false }, 403);
+      const q = url.searchParams.get("q") || "ايه عاصمة مصر؟";
+      const model = url.searchParams.get("model") || "@cf/meta/llama-3.1-8b-instruct";
+      const t0 = Date.now();
+      try {
+        const out = await env.AI.run(model, { messages: [{ role: "user", content: q }], max_tokens: 200 });
+        return json({ ok: true, model, ms: Date.now() - t0, text: (out.response || "").slice(0, 400) });
+      } catch (e) {
+        return json({ ok: false, model, ms: Date.now() - t0, error: String(e).slice(0, 200) }, 500);
+      }
+    }
+    if (url.pathname === "/remtest") {
+      if (env.WEBHOOK_SECRET && request.headers.get("x-secret") !== env.WEBHOOK_SECRET) return json({ ok: false }, 403);
+      const sent = await features.runCron(env, "reminders");
+      return json({ ok: true, sent });
+    }
     if (url.pathname === "/crontest") {
       if (env.WEBHOOK_SECRET && request.headers.get("x-secret") !== env.WEBHOOK_SECRET) {
         return json({ ok: false }, 403);
@@ -1064,7 +2425,7 @@ export default {
       const pref = String(cb.data).slice(6);
       const lbl = MODEL_LABELS[pref] || MODEL_OPTIONS(env).find((o) => o.key === pref)?.label;
       if (lbl) {
-        await env.STATE.put(`model:${chatId}`, pref);
+        await sput(env, `model:${chatId}`, pref);
         await tg(env, "answerCallbackQuery", { callback_query_id: cb.id, text: `تم: ${lbl}` });
         const kb = {
           inline_keyboard: [[
@@ -1084,6 +2445,56 @@ export default {
           });
         }
       }
+      return json({ ok: true });
+    }
+
+    if (update.callback_query && String(update.callback_query.data || "").startsWith("sug:")) {
+      const cb = update.callback_query;
+      const chatId = String(cb.message?.chat?.id || cb.from?.id || "");
+      const idx = Number(String(cb.data).slice(4)) || 0;
+      const list = (await env.STATE.get(`sug:${chatId}`, "json")) || [];
+      const choice = list[idx];
+      await tg(env, "answerCallbackQuery", { callback_query_id: cb.id, text: choice ? `اخترت: ${choice}` : "مش متاح" });
+      if (choice) ctx.waitUntil(handleMessage(env, { message_id: Math.floor(Math.random() * 1e9), chat: { id: chatId }, text: choice, from: cb.from }));
+      return json({ ok: true });
+    }
+
+    if (update.callback_query && String(update.callback_query.data || "").startsWith("opt:")) {
+      const cb = update.callback_query;
+      const chatId = String(cb.message?.chat?.id || cb.from?.id || "");
+      const idx = Number(String(cb.data).slice(4)) || 0;
+      const opts = (await env.STATE.get(`opts:${chatId}`, "json")) || [];
+      const choice = opts[idx];
+      await tg(env, "answerCallbackQuery", { callback_query_id: cb.id, text: choice ? `اخترت: ${choice}` : "مش متاح" });
+      if (choice) {
+        ctx.waitUntil(handleMessage(env, { message_id: Math.floor(Math.random() * 1e9), chat: { id: chatId }, text: choice, from: cb.from }));
+      }
+      return json({ ok: true });
+    }
+
+    if (update.callback_query && String(update.callback_query.data || "").startsWith("act:")) {
+      const cb = update.callback_query;
+      const chatId = String(cb.message?.chat?.id || cb.from?.id || "");
+      const act = String(cb.data).slice(4);
+      const kv = env.STATE;
+      const state = (await kv.get(`chat:${chatId}`, "json")) || { turns: [] };
+      const lastUser = [...(state.turns || [])].reverse().find((t) => t[0] !== "النسر العظيم")?.[1] || "";
+      const lastBot = [...(state.turns || [])].reverse().find((t) => t[0] === "النسر العظيم")?.[1] || "";
+      await tg(env, "answerCallbackQuery", { callback_query_id: cb.id });
+      if (act === "voice") {
+        try {
+          const a = await synthesize(env, lastBot || "أنا معاك.");
+          await sendVoice(env, chatId, a.b64, a.mime, a.name);
+        } catch { await sendText(env, chatId, "الصوت مش راضي يتولّد دلوقتي."); }
+        return json({ ok: true });
+      }
+      const hint = act === "ex"
+        ? "\n\nهو طلب مثال: ادّي مثال واحد واضح وقصير على اللي شرحته، من غير ما تعيد الشرح."
+        : "\n\nهو طلب توضيح أكتر: زوّد تفصيل أوضح على اللي قلته، من غير ما تعيد نفس الكلام.";
+      try {
+        const out = await answerWithChain(env, [{ type: "text", text: lastUser || "وضّح أكتر" }], "", null, 900, chatId === String(env.OWNER_CHAT_ID || ""), lastUser, null, "auto", `ردك السابق: ${lastBot.slice(0, 300)}`, hint);
+        if (out.text) await sendTextKb(env, chatId, out.text, QUICK_KB);
+      } catch { await sendText(env, chatId, "الشبكة وقعت لحظة، جرّب تاني."); }
       return json({ ok: true });
     }
 

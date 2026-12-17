@@ -15,7 +15,22 @@
 
 const TG = (env) => `https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}`;
 
+function cleanMd(s) {
+  return String(s || "").replace(/\*\*([^*\n]{1,300})\*\*/g, "$1").replace(/__([^_\n]{1,300})__/g, "$1").replace(/`([^`\n]{1,300})`/g, "$1").replace(/^\s*#{1,6}\s*/gm, "").replace(/[*_]{1,2}/g, "");
+}
+
 async function tg(env, method, payload) {
+  if (env && env.__CAP) {
+    const id = (env.__CAP_ID = (env.__CAP_ID || 1) + 1);
+    const clean = { ...(payload || {}) };
+    if (typeof clean.text === "string") clean.text = cleanMd(clean.text);
+    env.__CAP.push({ method, payload: { ...clean, message_id: (payload && payload.message_id) || id } });
+    return { ok: true, result: { message_id: (payload && payload.message_id) || id } };
+  }
+  if (globalThis.__TG_CAPTURE) {
+    globalThis.__TG_CAPTURE.push({ method, chat_id: payload?.chat_id, text: payload?.text, reaction: payload?.reaction, buttons: payload?.reply_markup?.inline_keyboard?.flat().map((b) => b.text) });
+    return { ok: true, result: { message_id: 1 } };
+  }
   try {
     const res = await fetch(`${TG(env)}/${method}`, {
       method: "POST",
@@ -46,11 +61,11 @@ export function cfg(env) {
   return {
     on: String(env.PAYWALL_ENABLED || "off").toLowerCase() === "on",
     freeDaily: num(env.FREE_DAILY_MESSAGES, 100),
-    freeMaxOut: num(env.FREE_MAX_OUT, 120),
+    freeMaxOut: num(env.FREE_MAX_OUT, 900),
     plusDaily: num(env.PLUS_DAILY_MESSAGES, 5000), // سقف أمان ضد السبام بس، مش حد فعلي
     plusVoiceDaily: num(env.PLUS_DAILY_VOICE, 3),
     freeVoiceDaily: num(env.FREE_DAILY_VOICE, 3),
-    plusMaxOut: num(env.PLUS_MAX_OUT, 300),
+    plusMaxOut: num(env.PLUS_MAX_OUT, 1500),
     // سقف الفويس لكل الناس في اليوم: الخطة المجانية عند جوجل بتسمح بـ10 طلبات TTS في اليوم
     voiceGlobalDaily: num(env.VOICE_GLOBAL_DAILY, 10),
     priceEgp: num(env.PRICE_EGP, 100),
@@ -144,7 +159,7 @@ export async function grant(env, chatId, days, source = "manual", meta = {}) {
   const d = Number(days);
   const safeDays = Number.isFinite(d) && d > 0 ? d : c.days; // ممنوع صفر أو سالب
   const until = base + safeDays * 86400 * 1000;
-  await env.STATE.put(`sub:${chatId}`, JSON.stringify({
+  await sput(env, `sub:${chatId}`, JSON.stringify({
     plan: "plus", until, source, since: cur.plan === "plus" ? cur.since || Date.now() : Date.now(), ...meta,
   }));
   return until;
@@ -184,6 +199,12 @@ export async function limits(env, chatId) {
   };
 }
 
+// عدادات الحصة بقت في الـDO بدل KV (حد الكتابة اليومي في KV = 1000)
+let DOC_HELPERS = null;
+export function setDocHelpers(get, patch) { DOC_HELPERS = { get, patch }; }
+
+async function sput(env, k, v, o) { try { await sput(env, k, v, o); } catch (e) {} }
+
 async function used(env, chatId, kind) {
   const v = await env.STATE.get(`use:${cairoDay()}:${chatId}:${kind}`);
   return Number(v || 0);
@@ -192,6 +213,22 @@ async function used(env, chatId, kind) {
 /** يستهلك رسالة/فويس من حصة اليوم. kind = "text" | "voice". */
 export async function consume(env, chatId, kind = "text") {
   const c = cfg(env);
+  if (DOC_HELPERS) {
+    try {
+      const lim = await limits(env, chatId);
+      const cap = kind === "voice" ? lim.voiceDaily : lim.daily;
+      const day = cairoDay();
+      const doc = (await DOC_HELPERS.get(env, chatId)) || {};
+      const cnt = (doc.cnt && doc.cnt.day === day) ? doc.cnt : { day, text: 0, voice: 0 };
+      const now = kind === "voice" ? cnt.voice : cnt.text;
+      if (cap > 0 && now >= cap) {
+        return { ok: false, used: now, limit: cap, plan: lim.plan, kind, reason: lim.plan === "plus" ? "safety" : "user" };
+      }
+      cnt[kind] = now + 1;
+      await DOC_HELPERS.patch(env, chatId, { cnt });
+      return { ok: true, used: now + 1, limit: cap, plan: lim.plan, kind };
+    } catch (e) { /* نكمل على KV */ }
+  }
   const lim = await limits(env, chatId);
   const cap = kind === "voice" ? lim.voiceDaily : lim.daily;
   const key = `use:${cairoDay()}:${chatId}:${kind}`;
@@ -207,6 +244,22 @@ export async function consume(env, chatId, kind = "text") {
     }
     return { ok: false, used: now, limit: cap, plan: lim.plan, kind, reason: "user" };
   }
+  // حاجز أمان عام على مستوى البوت كله (مش لكل مستخدم): حماية من فاتورة أو حصة تفوت فجأة
+  if (kind === "text") {
+    const capKey = `use:${cairoDay()}:__all__:text`;
+    const capNow = Number((await env.STATE.get(capKey)) || 0);
+    const globalCap = num(env.GLOBAL_DAILY_CAP, 2500);
+    const ownerId = String(env.OWNER_CHAT_ID || "");
+    if (globalCap > 0 && capNow >= globalCap && String(chatId) !== ownerId) {
+      const warnKey = `capwarn:${cairoDay()}`;
+      if (!(await env.STATE.get(warnKey))) {
+        await sput(env, warnKey, "1", { expirationTtl: 90000 });
+        if (ownerId) await send(env, ownerId, `🚧 حاجز الأمان العام اشتغل النهاردة: ${capNow} رسالة (الحد ${globalCap}). البوت بيرد على الناس بـ«مزحوم» لحد بكرة.`);
+      }
+      return { ok: false, used: now, limit: cap, plan: lim.plan, kind, reason: "crowded" };
+    }
+    await sput(env, capKey, String(capNow + 1), { expirationTtl: 90000 });
+  }
   // سقف الفويس العام: مفيش معنى نبيع فويس أكتر من اللي جوجل بتسمح بيه في اليوم
   if (kind === "voice") {
     const gKey = `use:${cairoDay()}:__all__:voice`;
@@ -221,9 +274,9 @@ export async function consume(env, chatId, kind = "text") {
     if (isOwner && gNow >= c.voiceGlobalDaily) {
       return { ok: false, used: now, limit: cap, plan: lim.plan, kind, reason: "global" };
     }
-    await env.STATE.put(gKey, String(gNow + 1), { expirationTtl: 90000 });
+    await sput(env, gKey, String(gNow + 1), { expirationTtl: 90000 });
   }
-  await env.STATE.put(key, String(now + 1), { expirationTtl: 90000 });
+  await sput(env, key, String(now + 1), { expirationTtl: 90000 });
   return { ok: true, used: now + 1, limit: cap, plan: lim.plan, kind };
 }
 
@@ -255,7 +308,7 @@ const PAY = (c) => {
 *الباقات:*
 ${plansLines}
 
-*المجاني:* ${c.freeDaily} رسالة في اليوم، وفويس حسب المتاح في اليوم، وردود قصيرة.
+*المجاني:* ${c.freeDaily} رسالة في اليوم (مفتوح تقريبًا)، وفويس حسب المتاح في اليوم، وردود كاملة.
 *النسر+:* مفيش حد على عدد الرسايل (فيه سقف أمان عالي جدًا ضد السبام بس)، والردود أطول، والفويس متاح حسب المتوفر في اليوم (صوت واحد ثابت للجميع، ولسه بيتظبط).
 
 *طريقة الدفع:*
@@ -335,19 +388,76 @@ async function startVodafone(env, chatId, plan) {
 }
 
 export async function setAwaiting(env, chatId, plan) {
-  await env.STATE.put(`awaiting:${chatId}`, JSON.stringify({
+  await sput(env, `awaiting:${chatId}`, JSON.stringify({
     plan: plan.id, egp: plan.egp, label: plan.label, at: Date.now(),
   }), { expirationTtl: 86400 * 3 });
 }
 
 /** بيرجع true لو الرسالة دي كانت جزء من استلام الإيصال (فمتكملش للموديل). */
+
+// يقرا صورة الإيصال بالموديل ويطلع JSON: هل هي إيصال تحويل فودافون كاش؟ والمبلغ؟
+async function readReceipt(env, fileId, directB64 = null) {
+  try {
+    let b64 = directB64;
+    if (!b64) {
+      const info = await tg(env, "getFile", { file_id: fileId });
+      const path = info?.result?.file_path;
+      if (!path) return null;
+      const res = await fetch(`https://api.telegram.org/file/bot${env.TELEGRAM_BOT_TOKEN}/${path}`);
+      if (!res.ok) return null;
+      const buf = new Uint8Array(await res.arrayBuffer());
+      if (buf.length > 8_000_000) return null;
+      let bin = "";
+      for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode.apply(null, buf.subarray(i, i + 0x8000));
+      b64 = btoa(bin);
+    }
+    const expected = String(env.VODAFONE_CASH_NUMBER || "").replace(/\D/g, "");
+    const prompt = `اقرا الصورة دي. المطلوب: هل دي صورة إيصال تحويل فودافون كاش (محفظة موبايل) بيوضح إن حد حوّل فلوس؟
+رجّع JSON فقط:
+{"is_receipt":true|false,"kind":"transfer|invoice|other|unclear","amount":<المبلغ بالأرقام أو 0>,"wallet":"<رقم المحفظة اللي اتحول عليها أو فاضي>","wallet_match":true|false,"sender":"<الراسل أو فاضي>","date":"<التاريخ أو فاضي>","confidence":0.0}
+قواعد:
+- is_receipt تبقى true بس لو ده إيصال تحويل فعلي (تحويل فلوس لمحفظة). فاتورة شراء أو إيصال دفع متجر أو صورة عادية = false و kind المناسب.
+- wallet_match تبقى true بس لو رقم المحفظة اللي في الصورة هو ${expected || "(غير محدد)"} (قارن الأرقام بدون مسافات).
+- لو الصورة مش واضحة أو مش قادر تقرا المبلغ: confidence صغيرة و amount 0.
+ممنوع أي كلام برّه الـJSON.`;
+    const r = await fetch("https://generativelanguage.googleapis.com/v1beta/interactions", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-goog-api-key": env.GEMINI_API_KEY },
+      body: JSON.stringify({
+        model: env.GEMINI_MODEL || "gemini-3.1-flash-lite",
+        input: [{ type: "user_input", content: [{ type: "image", data: b64, mime_type: "image/jpeg" }, { type: "text", text: prompt }] }],
+        generation_config: { max_output_tokens: 200 },
+      }),
+    });
+    if (!r.ok) return null;
+    const data = await r.json();
+    let out = "";
+    for (const step of data.steps || []) {
+      if (step.type !== "model_output") continue;
+      for (const c of step.content || []) if (c.type === "text" && c.text) out += c.text;
+    }
+    const m = out.match(/\{[\s\S]*\}/);
+    if (!m) return null;
+    const j = JSON.parse(m[0]);
+    return { isReceipt: !!j.is_receipt, kind: String(j.kind || ""), amount: Number(j.amount || 0), wallet: String(j.wallet || ""), walletMatch: !!j.wallet_match, sender: String(j.sender || ""), date: String(j.date || ""), confidence: Number(j.confidence || 0) };
+  } catch { return null; }
+}
+
 export async function handleReceiptMessage(env, msg) {
   const chatId = String(msg?.chat?.id || "");
   if (!chatId) return false;
   const waiting = await env.STATE.get(`awaiting:${chatId}`, "json");
-  if (!waiting) return false;
   const c = cfg(env);
-  const plan = planOf(c, waiting.plan);
+  const plan = waiting ? planOf(c, waiting.plan) : null;
+  // من غير حالة انتظار، الصور والملفات بس هي اللي بتتحسب إيصال — الكلام العادي يروح للرد
+  const hasMedia = !!(msg.photo && msg.photo.length) || !!msg.document;
+  if (!waiting && !hasMedia) return false;
+  if (!waiting) {
+    // حتى لو مدوسش «حوّلت»: أي صورة من مستخدم مجاني (والبوابة شغالة) بنحاول نقراها كإيصال
+    const ownerId = await ownerOf(env);
+    if (chatId === ownerId) return false;
+    if (!c.on || (await isPlus(env, chatId))) return false;
+  }
   const photo = msg.photo && msg.photo.length ? msg.photo[msg.photo.length - 1] : null;
   const doc = msg.document || null;
 
@@ -359,31 +469,69 @@ export async function handleReceiptMessage(env, msg) {
     return false;
   }
 
+  // ١) رد فوري + رياكشن على رسالة الإيصال نفسها قبل أي حاجة
+  await tg(env, "setMessageReaction", {
+    chat_id: chatId,
+    message_id: msg.message_id,
+    reaction: [{ type: "emoji", emoji: "👍" }],
+    is_big: false,
+  });
+  await send(env, chatId, "وصل الإيصال ✅ بقراه دلوقتي وأشوفه، ثانية واحدة.");
+
   const owner = await ownerOf(env);
-  if (!owner) return false;
   const who = msg.from || {};
   const label = who.username ? `@${who.username}` : (who.first_name || "مستخدم");
-  const caption = `🧾 إيصال تحويل جديد\n\n${label} (id ${chatId})\nالباقة: ${plan.label} — ${plan.egp} جنيه (${plan.days} يوم)\n\nاتأكد من المحفظة الأول، وبعدين وافق:`;
+  const fileId = photo ? photo.file_id : doc.file_id;
+
+  // ٢) نحاول نقراه ونفعّل تلقائي
+  const rec = await readReceipt(env, fileId, photo?.__b64 || doc?.__b64 || null);
+  let chosen = waiting ? plan : null;
+  if (rec && rec.isReceipt && rec.walletMatch && rec.amount > 0 && rec.confidence >= 0.5) {
+    // لو مش محدد باقة، نختار أغلى باقة المبلغ بيغطيها
+    if (!chosen) {
+      const affordable = c.plans.filter((p) => rec.amount >= p.egp).sort((a, b) => b.egp - a.egp);
+      chosen = affordable[0] || null;
+    }
+    if (chosen && rec.amount >= chosen.egp) {
+      const until = await grant(env, chatId, chosen.days, "auto_receipt", { amount: rec.amount, receipt: fileId });
+      await env.STATE.delete(`awaiting:${chatId}`);
+      await env.STATE.delete(`pending:${chatId}`);
+      const rec2 = (await sub(env, chatId)) || {};
+      await send(env, chatId, `تم التفعيل ✅ باقة ${chosen.label} (${chosen.days} يوم) لحد ${arDate(until)} — فاضل ${arNum(daysLeft(until))} يوم.\nمفيش حدود على الرسايل، ولو حبيت تجدد في أي وقت قولي «عايز أشترك».`);
+      await sput(env, `autolog:${Date.now()}:${chatId}`, JSON.stringify({
+        at: Date.now(), chatId, who: label, username: who.username || "", plan: chosen.id, label: chosen.label,
+        egp: chosen.egp, amount: rec.amount, until, receipt: fileId,
+      }), { expirationTtl: 86400 * 180 });
+      if (owner) {
+        await send(env, owner, `⚡ تفعيل تلقائي\n${label}${who.username ? ` (@${who.username})` : ""} (id ${chatId})\nباقة ${chosen.label} — ${chosen.egp} جنيه (المبلغ في الإيصال: ${rec.amount})\nلحد ${arDate(until)}.\nلو فيه شك: /revoke ${chatId}`);
+      }
+      return true;
+    }
+  }
+
+  // ٣) مش إيصال واضح أو المبلغ أقل → لصاحب البوت بالزراير زي الأول
+  if (!owner) return true;
+  const planForOwner = chosen || (waiting ? plan : planOf(c, null));
+  const caption = `🧾 إيصال محتاج مراجعة\n\n${label} (id ${chatId})\nالباقة: ${planForOwner.label} — ${planForOwner.egp} جنيه (${planForOwner.days} يوم)\n` +
+    (rec ? `قراية الإيصال: ${rec.isReceipt ? "إيصال تحويل" : `مش إيصال تحويل (${rec.kind || "غير واضح"})`} — المبلغ: ${rec.amount || "مش واضح"} — رقم المحفظة مطابق؟ ${rec.walletMatch ? "أيوه" : "لأ"} — ثقة ${rec.confidence}\n` : "مش قدرت أقرا الصورة\n") +
+    `\nاتأكد من المحفظة الأول، وبعدين وافق:`;
   const kb = {
     inline_keyboard: [[
-      { text: `✅ موافقة (${plan.egp} ج)`, callback_data: `ok:${chatId}:${plan.id}` },
-      { text: "❌ رفض", callback_data: `no:${chatId}:${plan.id}` },
+      { text: `✅ موافقة (${planForOwner.egp} ج)`, callback_data: `ok:${chatId}:${planForOwner.id}` },
+      { text: "❌ رفض", callback_data: `no:${chatId}:${planForOwner.id}` },
     ]],
   };
-  const fileId = photo ? photo.file_id : doc.file_id;
   const res = photo
     ? await tg(env, "sendPhoto", { chat_id: owner, photo: fileId, caption, reply_markup: kb })
     : await tg(env, "sendDocument", { chat_id: owner, document: fileId, caption, reply_markup: kb });
 
-  await env.STATE.put(`pending:${chatId}`, JSON.stringify({
-    at: Date.now(), who: label, plan: plan.id, egp: plan.egp, receipt: fileId,
+  await sput(env, `pending:${chatId}`, JSON.stringify({
+    at: Date.now(), who: label, plan: planForOwner.id, egp: planForOwner.egp, receipt: fileId,
   }), { expirationTtl: 86400 * 7 });
   await env.STATE.delete(`awaiting:${chatId}`);
   if (!res || res.ok === false) {
     await send(env, chatId, "وصلني الإيصال، بس حصلت مشكلة وأنا ببعته لصاحب البوت. جرّب تبعته تاني بعد شوية.");
-    return true;
   }
-  await send(env, chatId, "وصلني الإيصال ✅ بعته لصاحب البوت يراجعه، وأول ما يتأكد من التحويل هقولك على طول.");
   return true;
 }
 
@@ -401,7 +549,7 @@ async function askOwnerToApprove(env, chatId, who, plan) {
       ]],
     },
   });
-  await env.STATE.put(`pending:${chatId}`, JSON.stringify({ at: Date.now(), who: label, plan: p.id, egp: p.egp }), { expirationTtl: 86400 * 7 });
+  await sput(env, `pending:${chatId}`, JSON.stringify({ at: Date.now(), who: label, plan: p.id, egp: p.egp }), { expirationTtl: 86400 * 7 });
 }
 
 async function starsInvoice(env, chatId) {
@@ -455,7 +603,7 @@ export async function handleUpdate(env, update) {
     if (!seen) {
       const days = Number(String(sp.invoice_payload || "").split(":")[1]) || c.days;
       const until = await grant(env, chatId, days, "stars", { charge_id: chargeId, stars: sp.total_amount });
-      if (chargeId) await env.STATE.put(`pay:${chargeId}`, "1");
+      if (chargeId) await sput(env, `pay:${chargeId}`, "1");
       await send(env, chatId, `تم الدفع ✅ النسر+ اتفعّل لحد ${arDate(until)}. استمتع.`);
       const owner = await ownerOf(env);
       if (owner) {
@@ -580,7 +728,7 @@ export async function dailyCheck(env) {
       const flag = `expired:${chatId}:${until}`;
       if (!(await env.STATE.get(flag))) {
         await send(env, chatId, expiryText());
-        await env.STATE.put(flag, "1", { expirationTtl: 86400 * 30 });
+        await sput(env, flag, "1", { expirationTtl: 86400 * 30 });
         sent.push(`${chatId}:expired`);
       }
       continue;
@@ -589,7 +737,7 @@ export async function dailyCheck(env) {
       const flag = `remind:${chatId}:${until}`;
       if (!(await env.STATE.get(flag))) {
         await send(env, chatId, reminderText(until));
-        await env.STATE.put(flag, "1", { expirationTtl: 86400 * 30 });
+        await sput(env, flag, "1", { expirationTtl: 86400 * 30 });
         sent.push(`${chatId}:remind`);
       }
     }
