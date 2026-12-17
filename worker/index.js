@@ -458,9 +458,21 @@ function cleanModelRefs(t) {
   return x.replace(/[ \t]{2,}/g, " ").replace(/\s+([.،])/g, "$1");
 }
 
+/** بيشيل أي رقم حديث كتبه الموديل جنب اسم كتاب — الأرقام بتيجي من التحقق بس */
+function stripHadithNumbers(t) {
+  const x = String(t || "");
+  return x.replace(/(البخاري|مسلم|الترمذي|النسائي|أبو\s*داود|ابن\s*ماجه|أحمد)([^\n]{0,90})/g, (m, book, tail) =>
+    book + tail
+      .replace(/(?:،|,)?\s*(?:رقم|برقم|رقمه)\s*[٠-٩0-9]{1,5}/g, "")
+      .replace(/\(\s*[،,]?\s*\)/g, "")
+      .replace(/\s*[،,]\s*[،,]/g, "،")
+      .replace(/\s{2,}/g, " ")
+  );
+}
+
 /** بيمسح/يثبّت أي حديث في الرد حسب التحقق */
 async function checkHadiths(env, text, chatId) {
-  const pre = cleanModelRefs(text);
+  const pre = stripHadithNumbers(cleanModelRefs(text));
   const spans = [...String(pre).matchAll(/[«"]([^«»"]{25,400})[»"]/g)];
   if (!spans.length) return { text, changed: 0, used: [] };
   let out = String(pre);
@@ -495,6 +507,13 @@ async function checkHadiths(env, text, chatId) {
     } catch (e) {}
     out = out.replace(/\n{3,}/g, "\n\n").trim();
     if (out.length < 40) out = "مش هقدر أستشهد بحديث من غير مرجع موثوق. اسألني عن الآيات أو الأحكام وأنا أجاوبك من المصادر المتاحة.";
+  }
+  // ضمانة أخيرة: نشيل أي رقم حديث كتبه الموديل، مع حماية المراجع اللي التحقق حطها
+  if (used.length) {
+    const keep = [];
+    out = out.replace(/\(رواه [^)]{2,40}\)/g, (m) => { keep.push(m); return `\u0001${keep.length - 1}\u0001`; });
+    out = stripHadithNumbers(out);
+    out = out.replace(/\u0001(\d+)\u0001/g, (m, i) => keep[Number(i)] || m);
   }
   out = out.replace(/(\(رواه [^)]{2,40}\))\s*\(\s*\d{1,5}\s*\)/g, "$1");
   out = out.replace(/\s*\(\s*\d{1,5}\s*\)\s*(\(رواه)/g, " $1");
