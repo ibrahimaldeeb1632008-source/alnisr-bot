@@ -13,7 +13,7 @@ globalThis.fetch = async (u, i = {}) => {
 };
 const store = new Map();
 const env = { TELEGRAM_BOT_TOKEN: process.env.TELEGRAM_BOT_TOKEN, GEMINI_API_KEY: process.env.GEMINI_API_KEY,
-  WEBHOOK_SECRET: "s", OWNER_CHAT_ID: "555", PAYWALL_ENABLED: "on", VODAFONE_CASH_NUMBER: "01021038392",
+  WEBHOOK_SECRET: "s", OWNER_CHAT_ID: "555", PAYWALL_ENABLED: "on", VODAFONE_CASH_NUMBER: "01000000000",
   GEMINI_MODEL: "gemini-3.1-flash-lite", VOICE_REPLY: "voice", VOICE_ID: "charon",
   TTS_MODEL: "gemini-3.8-flash-lite-tts", FREE_DAILY_MESSAGES: "10", PLUS_DAILY_MESSAGES: "60",
   PLUS_DAILY_VOICE: "3", VOICE_GLOBAL_DAILY: "10",

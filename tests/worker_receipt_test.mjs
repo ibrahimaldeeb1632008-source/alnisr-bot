@@ -12,7 +12,7 @@ globalThis.fetch = async (u, i = {}) => {
 };
 const store = new Map();
 const env = { TELEGRAM_BOT_TOKEN: "t", WEBHOOK_SECRET: "s", OWNER_CHAT_ID: "555",
-  PAYWALL_ENABLED: "on", VODAFONE_CASH_NUMBER: "01021038392",
+  PAYWALL_ENABLED: "on", VODAFONE_CASH_NUMBER: "01000000000",
   STATE: { get: async (k, t) => { const v = store.get(k); return v === undefined ? null : (t === "json" ? JSON.parse(v) : v); },
            put: async (k, v) => { store.set(k, v); }, delete: async (k) => { store.delete(k); } } };
 async function push(update) {

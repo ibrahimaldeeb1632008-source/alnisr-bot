@@ -2,7 +2,7 @@
 ويظبط الwebhook لو طلبت.
 
     CLOUDFLARE_API_TOKEN=... TELEGRAM_BOT_TOKEN=... GEMINI_API_KEY=... \
-    WEBHOOK_SECRET=... PAYWALL_ENABLED=on VODAFONE_CASH_NUMBER=01021038392 \
+    WEBHOOK_SECRET=... PAYWALL_ENABLED=on VODAFONE_CASH_NUMBER=01000000000 \
     python deploy/cf_deploy.py --set-webhook
 
 ده بديل deploy/cf_deploy.py القديم. الفرق الوحيد المهم: بيرفع billing.js كمان
