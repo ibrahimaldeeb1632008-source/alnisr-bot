@@ -1244,21 +1244,27 @@ function routeModels(env, text, pref = "auto", history = "") {
 }
 
 let GROQ_DOWN_UNTIL = 0;   // قاطع دائرة: لو جرو رجّع 429 منقربش منه دقيقة
+let GEMINI_DOWN_UNTIL = 0; // قاطع دائرة لجوجل: 503/429/تقطيع → منجربهوش ٤٥ ثانية بدل ما نضيّع وقت كل رسالة
 
 async function answerWithChain(env, parts, memory, prevId, maxOut, isOwner, text, audioModel = null, pref = "auto", history = "", style = "", onPartial = null) {
   const hasMedia = parts.some((p) => p.type !== "text");
   const { order: base, hard, strong } = routeModels(env, text, pref, history);
   // الرسايل الصوتية/الصور محتاجة موديل بيشوف ويسمع، فبيتقدم على غيره
-  const order = audioModel && hasMedia
+  let order = audioModel && hasMedia
     ? [audioModel, ...base.filter((m) => !m.startsWith("groq:"))]
     : base.filter((m) => !hasMedia || !m.startsWith("groq:"));
+  const gemDown = () => GEMINI_DOWN_UNTIL > Date.now();
+  // لو جوجل واقع، مسارات الدين/المحتوى (كلها جوجل) تاخد بديل جرو بدل ما تروح لموديل Workers AI الضعيف
+  if (!hasMedia && !order.some((m) => m.startsWith("groq:"))) {
+    order = [...order, `groq:${env.GROQ_MODEL_2 || "openai/gpt-oss-120b"}`, `groq:${env.GROQ_MODEL || "qwen/qwen3.8-27b"}`];
+  }
   const errors = [];
 
   // سباق: جرو وجوجل في نفس اللحظة، أول واحد يخلّص ناخده ونلغي التاني
   const textOnly = !parts.some((p) => p.type !== "text");
   const groqModel = (env.GROQ_MODEL_2 || "openai/gpt-oss-120b");
   const gemModel = env.GEMINI_MODEL || "gemini-3.1-flash-lite";
-  const canRace = textOnly && pref === "auto" && !audioModel && !RELIGIOUS_RE.test(text) && !CONTENT_RE.test(text)
+  const canRace = textOnly && pref === "auto" && !audioModel && !RELIGIOUS_RE.test(text)
     && !String(history || "").trim();
   if (canRace) {
     const tmo = Number(env.MODEL_TIMEOUT_MS || 12000);
@@ -1269,7 +1275,7 @@ async function answerWithChain(env, parts, memory, prevId, maxOut, isOwner, text
       if (p.name === "groq" && Date.now() < GROQ_DOWN_UNTIL) continue;
       racers.push(providerStream(env, p, parts, memory, maxOut, isOwner, tmo, history, style, onPartial));
     }
-    racers.push(geminiStream(env, parts, memory, prevId, maxOut, isOwner, gemModel, tmo, history, style, onPartial));
+    if (!gemDown()) racers.push(geminiStream(env, parts, memory, prevId, maxOut, isOwner, gemModel, tmo, history, style, onPartial));
     try {
       const first = await Promise.any(racers);
       if (first && first.text) {
@@ -1285,6 +1291,7 @@ async function answerWithChain(env, parts, memory, prevId, maxOut, isOwner, text
     const tmo = i === 0 ? Number(env.MODEL_TIMEOUT_MS || 12000) : Number(env.MODEL_TIMEOUT_MS_2 || 6000);
     try {
       if (m.startsWith("groq:") && Date.now() < GROQ_DOWN_UNTIL) { errors.push(`${m}: skipped (circuit open)`); continue; }
+      if (!m.startsWith("groq:") && gemDown()) { errors.push(`${m}: skipped (gemini down)`); continue; }
       const out = m.startsWith("groq:")
         ? (onPartial && !parts.some((p) => p.type !== "text")
             ? await groqStream(env, parts, memory, maxOut, isOwner, m.slice(5), tmo, history, style, onPartial)
@@ -1297,7 +1304,12 @@ async function answerWithChain(env, parts, memory, prevId, maxOut, isOwner, text
         return { ...out, model: m, hard, tried: errors.length };
       }
     } catch (e) {
-      errors.push(`${m}: ${String(e).slice(0, 120)}`);
+      const es = String(e);
+      errors.push(`${m}: ${es.slice(0, 120)}`);
+      // جوجل واقع أو مش لاحق: اقفل عليه ٤٥ ثانية بدل ما كل رسالة تجرب ٣ موديلات جوجل وتفشل
+      if (!m.startsWith("groq:") && /503|429|aborted|AbortError|timeout|overload|unavailable/i.test(es)) {
+        GEMINI_DOWN_UNTIL = Date.now() + 45000;
+      }
     }
   }
   // آخر حل: Workers AI (جوه نفس المنصة، مفيش حصة خارجية)
@@ -1766,7 +1778,7 @@ async function handleMessageInner(env, msg) {
   }
 
   // طلب صورة: البوت يولّدها بنفسه ويبعتها (Workers AI / flux-1-schnell)
-  let imgIntent = false, awaitingSubject = false, imgDoc = null;
+  let imgIntent = false, awaitingSubject = false, imgDoc = null, usedModel = "";
   if (quickText && !quickText.startsWith("/") && !msg.photo && !msg.document && !msg.voice) {
     if (IMG_REQ.test(quickText) || IMG_WORD.test(quickText) || /(^|\s)(صورة|صوره|رسمة|رسمه)(\s|$)/.test(quickText)) imgIntent = true;
     if (!imgIntent) {
@@ -2088,6 +2100,7 @@ async function handleMessageInner(env, msg) {
     clearTimeout(stuckTimer);
     reply = out.text;
     newId = out.id || state.iid;
+    usedModel = String(out.model || "");
     // حماية جودة الرد: قصير جدًا / تكرار / مش بالعربي رغم إن السؤال عربي
     const badReason = badReply(reply, text);
     if (badReason) {
@@ -2124,6 +2137,11 @@ async function handleMessageInner(env, msg) {
     }
   }
 
+  // حماية الفتوى: مسألة دينية اتجاوبت من موديل غير جوجل (جرو/Workers AI) = محتوى غير موثوق، مننشرش حكم غلط
+  if (RELIGIOUS_RE.test(text) && !CONTENT_RE.test(text) && usedModel && !/^gemini/.test(usedModel)) {
+    if (CAPTURE) CAPTURE.push(`[حماية الدين: موديل ${usedModel} — اتستبدل برد آمن]`);
+    reply = "مش قادر أتأكد من المصدر الشرعي دلوقتي. اسألني تاني بعد شوية وأنا أجاوبك بمصدر من القرآن أو الصحيحين.";
+  }
   const { clean: cleanRaw, facts } = splitReply(reply || "");
   const hf = (RELIGIOUS_RE.test(text) && !CONTENT_RE.test(text)) ? await checkHadiths(env, cleanRaw, chatId) : { text: cleanRaw, changed: 0, used: [] };
   const clean = hf.text;
