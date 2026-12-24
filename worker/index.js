@@ -1246,6 +1246,49 @@ function routeModels(env, text, pref = "auto", history = "") {
 let GROQ_DOWN_UNTIL = 0;   // قاطع دائرة: لو جرو رجّع 429 منقربش منه دقيقة
 let GEMINI_DOWN_UNTIL = 0; // قاطع دائرة لجوجل: 503/429/تقطيع → منجربهوش ٤٥ ثانية بدل ما نضيّع وقت كل رسالة
 
+/** ستريم من Workers AI (جوه كلاودفلير، أول توكن أسرع بكتير) — للأسئلة القصيرة البسيطة بس */
+async function cfStream(env, parts, memory, maxOut, isOwner, history, style, onPartial) {
+  if (!env.AI) throw new Error("no ai binding");
+  const prompt = parts.filter((p) => p.type === "text").map((p) => p.text).join("\n");
+  const res = await env.AI.run("@cf/meta/llama-3.1-8b-instruct-fast", {
+    messages: [
+      { role: "system", content: systemPrompt(memory, isOwner, history, style, true) },
+      { role: "user", content: prompt },
+    ],
+    max_tokens: Math.min(Number(maxOut) || 400, 500),
+    stream: true,
+  });
+  const reader = res && res.getReader ? res.getReader() : null;
+  if (!reader) throw new Error("no stream");
+  const dec = new TextDecoder();
+  let buf = "", acc = "", last = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buf += dec.decode(value, { stream: true });
+    const lines = buf.split("\n");
+    buf = lines.pop() || "";
+    for (const ln of lines) {
+      const s = ln.trim();
+      if (!s.startsWith("data:")) continue;
+      const payload = s.slice(5).trim();
+      if (!payload || payload === "[DONE]") continue;
+      try {
+        const j = JSON.parse(payload);
+        const piece = j.response || j.delta || "";
+        if (piece) {
+          acc += piece;
+          const now = Date.now();
+          if (onPartial && acc.length > 2 && now - last > 220) { last = now; try { onPartial(acc); } catch (e) {} }
+        }
+      } catch (e) { /* chunk مش JSON كامل */ }
+    }
+  }
+  const text = acc.trim();
+  if (!text) throw new Error("empty");
+  return { text, id: null, model: "cf-ai-stream" };
+}
+
 async function answerWithChain(env, parts, memory, prevId, maxOut, isOwner, text, audioModel = null, pref = "auto", history = "", style = "", onPartial = null) {
   const hasMedia = parts.some((p) => p.type !== "text");
   const { order: base, hard, strong } = routeModels(env, text, pref, history);
@@ -1276,6 +1319,14 @@ async function answerWithChain(env, parts, memory, prevId, maxOut, isOwner, text
       racers.push(providerStream(env, p, parts, memory, maxOut, isOwner, tmo, history, style, onPartial));
     }
     if (!gemDown()) racers.push(geminiStream(env, parts, memory, prevId, maxOut, isOwner, gemModel, tmo, history, style, onPartial));
+    // سؤال قصير بسيط: Workers AI بيبدأ يكتب أسرع بكتير لأنه جوه نفس الشبكة
+    // أسئلة واقعية قصيرة بس (مين/ايه/كام/فين/امتى/عاصمة) — مش أسئلة شرح ولا دردشة
+    const FACTQ = /(^|\s)(ايه|إيه|كام|كم|مين|فين|أين|امتى|إمتى|متى|عاصمة|عدد|معنى)(\s|\?|؟|$)/;
+    const shortSimple = String(text || "").split(/\s+/).filter(Boolean).length <= 5
+      && FACTQ.test(text) && /[?؟]\s*$/.test(String(text || "").trim());
+    if (shortSimple && env.AI && !RELIGIOUS_RE.test(text) && !CONTENT_RE.test(text)) {
+      racers.push(cfStream(env, parts, memory, maxOut, isOwner, history, style, onPartial));
+    }
     try {
       const first = await Promise.any(racers);
       if (first && first.text) {
@@ -1766,7 +1817,7 @@ async function handleMessageInner(env, msg) {
   if (text !== rawText) msg = { ...msg, text };
   const kv = env.STATE;
   const t0 = Date.now();
-  await tg(env, "sendChatAction", { chat_id: chatId, action: "typing" }).catch(() => {});
+  tg(env, "sendChatAction", { chat_id: chatId, action: "typing" }).catch(() => {});   // fire-and-forget: 150ms saved
   let placeholderId = null;
   const quickText = (msg.text || "").trim();
 
@@ -2046,7 +2097,8 @@ async function handleMessageInner(env, msg) {
   let newId = state.iid;
   let ctx2 = null;
   try {
-    const cachedAns = await kv.get(cacheKey);
+    const simpleShort = (text || "").split(/\s+/).filter(Boolean).length <= 6;
+    const cachedAns = simpleShort ? null : await kv.get(cacheKey);
     if (cachedAns) {
       reply = cachedAns;
       if (CAPTURE) CAPTURE.push("[من الكاش]");
@@ -2055,7 +2107,7 @@ async function handleMessageInner(env, msg) {
   } catch (e) {}
   try {
     const hasAudio = parts.some((p) => p.type === "audio");
-    const pref = (await kv.get(`model:${chatId}`)) || "auto";
+    const pref = (await kv.get(`model:${chatId}`).catch(() => null)) || "auto";
     const histLines = (state.turns || []).slice(-MAX_TURNS * 2).map(([who, what]) => `${who}: ${what}`).join("\n");
     const history = [state.summary ? `ملخص الكلام القديم: ${state.summary}` : "", histLines].filter(Boolean).join("\n");
     const lastBot = [...(state.turns || [])].reverse().find((t) => t[0] === "النسر العظيم")?.[1] || "";
