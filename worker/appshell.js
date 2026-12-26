@@ -143,7 +143,7 @@ textarea::placeholder{color:#7b756b}
 .sheet{position:fixed; inset:0; z-index:9; display:none; align-items:flex-end; background:rgba(2,3,6,.62); backdrop-filter:blur(6px)}
 .sheet.on{display:flex}
 .sheet .inner{max-height:82dvh; height:auto; overflow-y:auto; width:100%; display:block; background:linear-gradient(180deg,#0b0b0d,#050506); border:1px solid rgba(201,164,76,.26); border-bottom:0;
-  border-radius:26px 26px 0 0; padding:10px 16px calc(22px + env(safe-area-inset-bottom));
+  border-radius:26px 26px 0 0; padding:10px 16px calc(30px + env(safe-area-inset-bottom));
   animation:up .28s var(--spring); box-shadow:0 -24px 70px rgba(0,0,0,.7), inset 0 1px 0 rgba(240,217,168,.18)}
 .sheet .inner::before{content:""; display:block; width:44px; height:4px; border-radius:999px; background:linear-gradient(90deg,rgba(240,217,168,.15),rgba(201,164,76,.55),rgba(240,217,168,.15)); margin:0 auto 10px}
 @keyframes up{from{transform:translateY(26px);opacity:.5}to{transform:none;opacity:1}}
