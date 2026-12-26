@@ -142,21 +142,22 @@ textarea::placeholder{color:#7b756b}
 .att button{margin-inline-start:auto;background:none;border:0;color:var(--muted);font-size:18px;cursor:pointer}
 .sheet{position:fixed; inset:0; z-index:9; display:none; align-items:flex-end; background:rgba(2,3,6,.62); backdrop-filter:blur(6px)}
 .sheet.on{display:flex}
-.sheet .inner{max-height:82dvh; overflow-y:auto; width:100%; display:block; background:linear-gradient(180deg,#12161e,#0a0d13); border:1px solid var(--hair); border-bottom:0;
-  border-radius:26px 26px 0 0; padding:10px 16px calc(18px + env(safe-area-inset-bottom));
-  animation:up .28s var(--spring); box-shadow:0 -20px 60px rgba(0,0,0,.55)}
-.sheet .inner::before{content:""; display:block; width:44px; height:4px; border-radius:999px; background:rgba(255,255,255,.16); margin:0 auto 12px}
+.sheet .inner{max-height:82dvh; height:auto; overflow-y:auto; width:100%; display:block; background:linear-gradient(180deg,#0b0b0d,#050506); border:1px solid rgba(201,164,76,.26); border-bottom:0;
+  border-radius:26px 26px 0 0; padding:10px 16px calc(22px + env(safe-area-inset-bottom));
+  animation:up .28s var(--spring); box-shadow:0 -24px 70px rgba(0,0,0,.7), inset 0 1px 0 rgba(240,217,168,.18)}
+.sheet .inner::before{content:""; display:block; width:44px; height:4px; border-radius:999px; background:linear-gradient(90deg,rgba(240,217,168,.15),rgba(201,164,76,.55),rgba(240,217,168,.15)); margin:0 auto 10px}
 @keyframes up{from{transform:translateY(26px);opacity:.5}to{transform:none;opacity:1}}
-.sheet h3{margin:2px 0 12px; font-size:14px; color:var(--muted); font-weight:700; letter-spacing:.3px}
-.srow{display:flex; align-items:center; gap:10px; flex:0 0 auto; padding:12px 14px; border-radius:16px; cursor:pointer; font-size:15.5px;
-  transition:background .16s}
+.sheet h3{margin:2px 0 8px; font-size:13.5px; color:#c9a44c; font-weight:700; letter-spacing:.4px}
+.srow{display:flex; align-items:center; gap:10px; flex:0 0 auto; padding:10px 6px; border-radius:14px; cursor:pointer; font-size:15.5px; line-height:1.35;
+  border-bottom:1px solid rgba(201,164,76,.12); transition:background .16s}
+.srow:last-child{border-bottom:0}
 .srow:active{background:var(--glass)}
 .srow .k{flex:1}
-.srow small{color:var(--muted); font-size:12px; display:block; font-weight:400; margin-top:2px}
-.toggle{width:46px;height:27px;border-radius:999px;background:rgba(255,255,255,.10);position:relative;flex:0 0 auto;transition:.2s}
-.toggle.on{background:linear-gradient(135deg,#e9c88a,#c9a44c)}
-.toggle::after{content:"";position:absolute;top:3px;inset-inline-start:3px;width:21px;height:21px;border-radius:50%;background:#fff;transition:.2s var(--spring)}
-.toggle.on::after{inset-inline-start:22px}
+.srow small{color:#9c9077; font-size:12px; display:block; font-weight:400; margin-top:2px; line-height:1.3}
+.toggle{width:46px;height:27px;border-radius:999px;background:rgba(240,217,168,.08);border:1px solid rgba(201,164,76,.32);position:relative;flex:0 0 auto;transition:.2s}
+.toggle.on{background:linear-gradient(135deg,#f0d9a8,#c9a44c);border-color:rgba(240,217,168,.75);box-shadow:0 0 14px rgba(201,164,76,.45)}
+.toggle::after{content:"";position:absolute;top:2px;inset-inline-start:2px;width:21px;height:21px;border-radius:50%;background:#0a0a0c;border:1px solid rgba(240,217,168,.55);transition:.2s var(--spring)}
+.toggle.on::after{inset-inline-start:21px;background:#1a1408;border-color:rgba(26,20,8,.6)}
 img.av{object-fit:cover; display:block; padding:0}
 .empty{display:none; flex:1; flex-direction:column; align-items:center; justify-content:center; text-align:center; padding:0 18px 120px; gap:22px}
 .empty.on{display:flex}
@@ -278,6 +279,7 @@ body.isempty .modes{display:none}
   var offEl = document.getElementById("off");
   var gate = document.getElementById("gate");
   var sheet = document.getElementById("sheet");
+  if (location.hash === "#settings") { setTimeout(function(){ if (sheet) sheet.classList.add("on"); }, 120); }
   var busy = false, media = null, liveEl = null, chipsEl = null;
   var landEl = document.getElementById("land");
   function showLand(v){ if (landEl) landEl.classList.toggle("on", !!v); }

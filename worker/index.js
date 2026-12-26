@@ -781,6 +781,7 @@ RULES:
 2. ادخل في الجواب على طول. ممنوع «بالطبع» أو مقدمات أو خواتيم أو «لو محتاج حاجة تانية».
 3. أول سطر = الجواب. التفصيل بعده بس لو محتاج.
 4. ممنوع «مش فاهم» أو تطلب إعادة صياغة — اسأل سؤال توضيح واحد قصير.
+4ب. لو ردك السابق كان سؤال توضيحي والمستخدم رد بكلمة أو كلمتين من غير تفاصيل جديدة، ممنوع تسأل سؤال توضيحي تاني: اختار الاتجاه الأقرب وابدأ التنفيذ، أو اعرض ٣ اختيارات مرقّمة (١ ٢ ٣) يختار منها. ممنوع تكرر نفس السؤال بصيغة تانية.
 5. متكررش نفس الجمل ولا نفس القالب كل مرة.
 6. لو بعت صورة/ملف/فويس: اقراه ورد على اللي جواه على طول.
 6b. إنت بتولّد الصور بنفسك. ممنوع تمامًا تكتب للإنسان «برومبت جاهز» أو تقوله ينسخه في Midjourney أو أي أداة تانية — لو طلب صورة قول له يبعتها كطلب عادي وإنت هتعملها.
@@ -2112,11 +2113,27 @@ async function handleMessageInner(env, msg) {
     const history = [state.summary ? `ملخص الكلام القديم: ${state.summary}` : "", histLines].filter(Boolean).join("\n");
     const lastBot = [...(state.turns || [])].reverse().find((t) => t[0] === "النسر العظيم")?.[1] || "";
     const memText = [profileText(profile, subRec), memory.join("\n")].filter(Boolean).join("\n");
+    // كشف الحلقة: نفس الكلمة القصيرة اتكررت، أو البوت سأل سؤال توضيحي مرتين ورا بعض
+    let loopNote = "";
+    try {
+      const clean = (x) => normalizeAr(String(x || "")).replace(/[؟?.,،!:؛]/g, " ").replace(/\s+/g, " ").trim();
+      const normNow = clean(text);
+      const wordsNow = normNow.split(" ").filter(Boolean);
+      const shortNow = wordsNow.length > 0 && wordsNow.length <= 3;
+      const uTurns = (state.turns || []).filter((t) => t[0] !== "النسر العظيم").map((t) => clean(t[1]));
+      const prevUser = uTurns.length ? uTurns[uTurns.length - 1] : "";
+      const bTurns = (state.turns || []).filter((t) => t[0] === "النسر العظيم").slice(-2).map((t) => String(t[1] || "").trim());
+      const botAskedTwice = bTurns.length === 2 && bTurns.every((x) => /[؟?]\s*$/.test(x));
+      if (shortNow && ((prevUser && normNow === prevUser) || botAskedTwice)) {
+        loopNote = "\n\n⚠️ المستخدم واقف يكرر نفس الكلمة القصيرة («" + normNow.slice(0, 40) + "») — ده مش سؤال جديد. ممنوع تسأله سؤال توضيحي تاني ولا تعيد سؤال سابق. اختار أنت الاتجاه الأقرب من كلامه وابدأ التنفيذ فورًا، أو اعرض ٣ اختيارات مرقّمة (١ ٢ ٣) يختار منها برقم.";
+        if (CAPTURE) CAPTURE.push("[حلقة: منع سؤال توضيحي مكرر]");
+      }
+    } catch (e) {}
     const styleX = contentHint(text) + styleHint(text) + ((access.plan && access.plan !== "free")
       ? "\n\nالطول: هو مشترك، فادّي تفاصيل وشرح أعمق من المعتاد (أمثلة وخطوات) طول ما السؤال محتاج، وبس لما يفيده."
       : "\n\nالطول: رد كامل ومفيد زي ما السؤال محتاج — يطول لو محتاج شرح، ويقصر لو السؤال بسيط. ممنوع تقطع الفكرة في نصها.")
       + (lastBot ? `\n\nآخر رد قلته له كان: «${lastBot.slice(0, 200)}» — متكررش نفس الجمل ولا نفس النصايح اللي فيه.` : "")
-      + (/^\s*(كمّل|كمل|كملها|كمّلها|continue)\s*[.،!]*\s*$/i.test(text) ? "\n\nهو بيقول «كمّل»: كمّل نفس الموضوع من النقطة اللي وقفت عندها، من غير ما تعيد اللي قلته." : "");
+      + (/^\s*(كمّل|كمل|كملها|كمّلها|continue)\s*[.،!]*\s*$/i.test(text) ? "\n\nهو بيقول «كمّل»: كمّل نفس الموضوع من النقطة اللي وقفت عندها، من غير ما تعيد اللي قلته." : "") + loopNote;
     const audioM = hasAudio ? (env.GEMINI_MODEL_AUDIO || "gemini-3.5-flash-lite") : null;
     ctx2 = { memText, history, styleX, audioM, pref };
     let firstPaint = 0;
