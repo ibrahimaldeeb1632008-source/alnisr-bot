@@ -142,13 +142,13 @@ textarea::placeholder{color:#7b756b}
 .att button{margin-inline-start:auto;background:none;border:0;color:var(--muted);font-size:18px;cursor:pointer}
 .sheet{position:fixed; inset:0; z-index:9; display:none; align-items:flex-end; background:rgba(2,3,6,.62); backdrop-filter:blur(6px)}
 .sheet.on{display:flex}
-.sheet .inner{max-height:82dvh; overflow-y:auto; width:100%; background:linear-gradient(180deg,#12161e,#0a0d13); border:1px solid var(--hair); border-bottom:0;
+.sheet .inner{max-height:82dvh; overflow-y:auto; width:100%; display:block; background:linear-gradient(180deg,#12161e,#0a0d13); border:1px solid var(--hair); border-bottom:0;
   border-radius:26px 26px 0 0; padding:10px 16px calc(18px + env(safe-area-inset-bottom));
   animation:up .28s var(--spring); box-shadow:0 -20px 60px rgba(0,0,0,.55)}
 .sheet .inner::before{content:""; display:block; width:44px; height:4px; border-radius:999px; background:rgba(255,255,255,.16); margin:0 auto 12px}
 @keyframes up{from{transform:translateY(26px);opacity:.5}to{transform:none;opacity:1}}
 .sheet h3{margin:2px 0 12px; font-size:14px; color:var(--muted); font-weight:700; letter-spacing:.3px}
-.srow{display:flex; align-items:center; gap:10px; padding:11px 12px; border-radius:16px; cursor:pointer; font-size:15.5px;
+.srow{display:flex; align-items:center; gap:10px; flex:0 0 auto; padding:12px 14px; border-radius:16px; cursor:pointer; font-size:15.5px;
   transition:background .16s}
 .srow:active{background:var(--glass)}
 .srow .k{flex:1}
