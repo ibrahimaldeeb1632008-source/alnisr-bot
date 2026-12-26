@@ -1151,7 +1151,7 @@ export class Ticker {
 
 export async function runTicks(env) {
   const now = Date.now();
-  await sput(env, "tickbeat", String(now), { expirationTtl: 3600 });
+  // اتشالت: نبضة كل دقيقة كانت بتضيع كتابات من غير أي قارئ
   await runCron(env, "reminders");
   const cp = cairoParts(now);
   const h = cp.h;

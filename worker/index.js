@@ -2271,7 +2271,7 @@ async function handleMessageInner(env, msg) {
 
 export default {
   async scheduled(event, env, ctx) {
-    ctx.waitUntil(env.STATE.put("cronbeat", String(Date.now()), { expirationTtl: 600 }));
+    // مفيش كتابة KV هنا: الكرون بيشتغل كل دقيقة، وكتابة نبضة كل دقيقة = ١٤٤٠ كتابة/يوم = فوق حد KV المجاني (١٠٠٠)
     const cron = String(event?.cron || "");
     if (cron === "0 7 * * *") { ctx.waitUntil(billing.dailyCheck(env)); return; }
     if (cron === "0 8 * * *") { ctx.waitUntil(features.runCron(env, "daily")); return; }
