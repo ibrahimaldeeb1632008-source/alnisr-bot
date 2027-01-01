@@ -725,6 +725,17 @@ async function sendPhoto(env, chatId, b64, caption = "") {
   return !!out.ok;
 }
 
+async function sendDocument(env, chatId, text, filename, caption = "", mime = "text/html") {
+  if (CAPTURE) { CAPTURE.push(`[ملف ${filename} ${text.length} chars] ${caption}`.trim()); return true; }
+  const form = new FormData();
+  form.append("chat_id", String(chatId));
+  if (caption) form.append("caption", String(caption).slice(0, 900));
+  form.append("document", new Blob([new TextEncoder().encode(text)], { type: mime }), filename);
+  const res = await fetch(`${TG_API(env)}/sendDocument`, { method: "POST", body: form });
+  const out = await res.json().catch(() => ({ ok: false }));
+  return !!out.ok;
+}
+
 // قاموس عربي → إنجليزي بسيط لبرومبت الصور (لو الموديل فشل)
 function arToEnPrompt(subject) {
   const s = String(subject || "");
@@ -784,6 +795,7 @@ RULES:
 4ب. لو ردك السابق كان سؤال توضيحي والمستخدم رد بكلمة أو كلمتين من غير تفاصيل جديدة، ممنوع تسأل سؤال توضيحي تاني: اختار الاتجاه الأقرب وابدأ التنفيذ، أو اعرض ٣ اختيارات مرقّمة (١ ٢ ٣) يختار منها. ممنوع تكرر نفس السؤال بصيغة تانية.
 5. متكررش نفس الجمل ولا نفس القالب كل مرة.
 6. لو بعت صورة/ملف/فويس: اقراه ورد على اللي جواه على طول.
+6ج. ممنوع توعد بمونتاج فيديو أو أنيميشن أو تسليم فيلم جاهز — الإمكانيات الحقيقية: خطط إنتاج وسكريبتات وتقطيع مشاهد، توليد صور، صفحات HTML، وترجمة لأي لغة. لو طلب حاجة مش متاحة قول بصراحة إنها مش متاحة هنا وقدّم أقرب حاجة متاحة.
 6b. إنت بتولّد الصور بنفسك. ممنوع تمامًا تكتب للإنسان «برومبت جاهز» أو تقوله ينسخه في Midjourney أو أي أداة تانية — لو طلب صورة قول له يبعتها كطلب عادي وإنت هتعملها.
 7. متقولش إنك بوت ولا تشرح نفسك.
 8. الدين: عقيدة، فقه وعبادات ومعاملات، سيرة، تفسير، حديث، أخلاق، تاريخ، مذاهب، ومسائل معاصرة.
@@ -1434,6 +1446,238 @@ async function transcribe(env, parts) {
   return out && out !== "غير واضح" ? out : "";
 }
 
+// ---------------------------------------------------------------- ترجمة لأي لغة
+const TR_HEAD = /^\s*\/(?:tr|translate)(?:@\w+)?\b[\s:،,]*/i;
+const TR_BARE = /^\s*(?:ترجم|ترجملي|ترجمه|ترجمها|ترجمهالي|ترجمليها)\s*[؟!.،]*\s*$/i;
+
+function looksArabic(t) {
+  const x = String(t || "");
+  if (!x.trim()) return false;
+  const ar = (x.match(/[\u0621-\u064A]/g) || []).length;
+  const letters = (x.match(/[A-Za-z\u0621-\u064A]/g) || []).length;
+  return letters > 0 && ar / letters > 0.5;
+}
+
+const TR_INSTR = "ترجم المحتوى اللي معايا للعربي (فصحى سهلة ومباشرة). لو فيه صورة فيها كلام: اقرا الكلام اللي جواها الأول وبعدين اترجمه. اكتب الترجمة بس، من غير مقدمات ولا تعليق ولا شرح، وحافظ على الأسطر والتنسيق.";
+
+async function handleTranslate(env, msg, chatId, isOwner) {
+  const raw = (msg.text || msg.caption || "").trim();
+  const body = raw.replace(TR_HEAD, "").trim();
+  let hint = "", parts = [];
+  const r = msg.reply_to_message;
+  if (r) {
+    const rt = (r.text || r.caption || "").trim();
+    if (rt) hint = rt;
+    else if (r.photo || r.document) { try { parts = (await buildParts(env, r)).parts; } catch (e) {} }
+  }
+  if (!hint && !parts.length) {
+    if (msg.photo || msg.document) { try { parts = (await buildParts(env, msg)).parts; } catch (e) {} }
+    else hint = body;
+  }
+  if (!hint && !parts.length) {
+    await sendText(env, chatId, "ابعتلي الرسالة اللي عايز تترجمها، أو اعمل reply عليها واكتب /tr.");
+    return true;
+  }
+  if (hint && !parts.length && looksArabic(hint)) {
+    await sendText(env, chatId, "الكلام ده عربي أصلاً، مش محتاج ترجمة.");
+    return true;
+  }
+  const ask = hint ? `${TR_INSTR}\n\nالنص:\n${hint}` : TR_INSTR;
+  const style = "\n\nالمهمة الحالية: ترجمة فقط. متردش على الكلام اللي جواك ومتعلّقش عليه، اترجمه للعربي وخلاص.";
+  let out = null;
+  try {
+    out = await geminiCall(env, [...parts, { type: "text", text: ask }], "", null, 1400, isOwner,
+      env.GEMINI_MODEL || "gemini-3.1-flash-lite", 22000, "", style);
+  } catch (e) { if (CAPTURE) CAPTURE.push(`[ترجمة: gemini فشل ${String(e).slice(0, 80)}]`); }
+  let text = (out && out.text ? out.text : "").trim();
+  if (!text) {
+    try {
+      const g = await groqChat(env, [...parts, { type: "text", text: ask }], "", 1400, isOwner, undefined, 22000, "", style);
+      text = (g && g.text ? g.text : "").trim();
+    } catch (e) {}
+  }
+  await sendText(env, chatId, text || "مش عارف أترجم ده دلوقتي، جرّب تاني أو ابعت النص كتابة.");
+  return true;
+}
+
+// ---------------------------------------------------------------- مسلسلات وأفلام
+const SERIES_WORD = /(مسلسل|مسلسله|مسلسلة|فيلم|سيناريو|\bseries\b|\bfilm\b|\bmovie\b)/i;
+const SERIES_ASK = /(اعمل|اعملي|عايز|عاوز|عاوزه|اكتب|حضّر|حضر|جهّز|جهز|انشئ|أنشئ|سوّي|سوي|خطط|create|make|write|plan)/i;
+const SERIES_Q = /^\s*(ايه|إيه|أيه|احسن|أحسن|مين|فين|امتي|إمتى|ليه|ازاي|إزاي|كام|هل|اقترح|رشح)\b/;
+const SERIES_IMGS_RE = /(?:صور|صوّر|اعمل صور|كمّل صور)\s*(?:الحلقه|الحلقة|حلقه|حلقة)?\s*([0-9٠-٩]+)?/;
+
+function seriesTopic(raw) {
+  return String(raw || "")
+    .replace(/^\/?(?:series|film|movie|مسلسل|فيلم|سيناريو)\s*/i, "")
+    .replace(/(اعمل|اعملي|عايز|عاوز|اكتب|حضّر|حضر|جهّز|جهز|انشئ|أنشئ|لي|لى|من فضلك|لو سمحت|عن|حول)/g, " ")
+    .replace(/\b(series|film|movie|about|on)\b/gi, " ")
+    .replace(/[؟!.,،]/g, " ")
+    .replace(/\s+/g, " ").trim();
+}
+
+function pickJson(t) {
+  const s = String(t || "").replace(/```json/gi, "").replace(/```/g, "");
+  const a = s.indexOf("{"), b = s.lastIndexOf("}");
+  if (a < 0 || b <= a) return null;
+  try { return JSON.parse(s.slice(a, b + 1)); } catch (e) { return null; }
+}
+
+const AR_NUM = ["", "١", "٢", "٣", "٤", "٥", "٦", "٧", "٨", "٩", "١٠"];
+function arNum(n) { const i = Number(n); return AR_NUM[i] || String(n); }
+
+function planText(plan) {
+  const eps = Array.isArray(plan.episodes) ? plan.episodes : [];
+  const out = [];
+  out.push(`🎬 «${plan.title || "من غير عنوان"}»`);
+  if (plan.logline) out.push(String(plan.logline));
+  out.push(`${plan.format || (eps.length > 1 ? "مسلسل" : "فيلم")} — ${arNum(eps.length)} ${eps.length > 1 ? "حلقات" : "حلقة"}`);
+  if (Array.isArray(plan.sources) && plan.sources.length) out.push(`المصادر: ${plan.sources.join(" · ")}`);
+  if (plan.notes) out.push(`ملاحظة: ${plan.notes}`);
+  for (const ep of eps) {
+    out.push("");
+    out.push(`— الحلقة ${arNum(ep.n)}: ${ep.title || ""}`);
+    if (ep.logline) out.push(String(ep.logline));
+    const sc = Array.isArray(ep.scenes) ? ep.scenes : [];
+    for (const scn of sc) {
+      out.push(`  ${arNum(scn.n)}) ${scn.slug || ""} — ${scn.action || ""}`);
+    }
+  }
+  return out.join("\n");
+}
+
+async function sendSceneImages(env, chatId, plan, epNo, cap) {
+  const eps = Array.isArray(plan.episodes) ? plan.episodes : [];
+  const ep = eps.find((e) => Number(e.n) === Number(epNo)) || eps[0];
+  if (!ep) return 0;
+  const scenes = (Array.isArray(ep.scenes) ? ep.scenes : []).slice(0, cap);
+  let done = 0;
+  for (const scn of scenes) {
+    let promptEn = String(scn.image || "").trim();
+    if (!promptEn || /[\u0600-\u06FF]/.test(promptEn)) {
+      try {
+        const tr = await geminiCall(env, [{ type: "text", text:
+          `Write ONE short English image prompt (max 25 words, English letters only) for this scene: ${scn.action || scn.slug || ""}` }],
+          "", null, 100, false, env.GEMINI_MODEL || "gemini-3.1-flash-lite", 8000);
+        promptEn = String(tr.text || "").replace(/^["'\s]+|["'\s]+$/g, "").slice(0, 300);
+      } catch (e) { promptEn = ""; }
+    }
+    if (!promptEn || /[\u0600-\u06FF]/.test(promptEn)) continue;
+    try {
+      const b64 = await genImage(env, promptEn + ", cinematic still, highly detailed", 4);
+      const cap2 = `الحلقة ${arNum(ep.n)} · مشهد ${arNum(scn.n)}\n${scn.slug || ""}`;
+      const ok = await sendPhoto(env, chatId, b64, cap2);
+      if (ok) done++;
+      if (CAPTURE) CAPTURE.push(`[صورة مشهد ${scn.n}]`);
+    } catch (e) {
+      if (CAPTURE) CAPTURE.push(`[فشل صورة مشهد ${scn.n}: ${String(e).slice(0, 80)}]`);
+    }
+  }
+  return done;
+}
+
+async function handleSeries(env, msg, chatId, isOwner) {
+  const raw = (msg.text || "").trim();
+  const isFilm = /(فيلم|\bfilm\b|\bmovie\b)/i.test(raw);
+  const topic = seriesTopic(raw);
+  if (topic.length < 3) {
+    await sendText(env, chatId, "قولي موضوع المسلسل أو الفيلم: «اعمل مسلسل عن …» أو «اعمل فيلم عن …».");
+    return true;
+  }
+  const nEp = isFilm ? 1 : 6;
+  const nSc = isFilm ? 8 : 5;
+  const ask = `انت كاتب سيناريو محترف. اعمل خطة إنتاج ${isFilm ? "فيلم" : "مسلسل"} عن: «${topic}».
+
+قواعد الدقة (إلزامية):
+- لو الموضوع ديني: التزم بالقرآن والتفسير الميسر، والحديث من البخاري ومسلم بس، ومتألفش حديث ولا تنسب قول لعالِم من غير مصدر.
+- لو الموضوع تاريخي (غزوات، خلفاء، أمم سابقة، سيرة، تاريخ إسلامي): اشتغل من مصادر تاريخية معروفة بالاسم، واذكرها في حقل sources.
+- لو الروايات مختلفة فعلاً: قول ده صريح في حقل notes («فيها خلاف بين الروايات») من غير ما تحسم من غير دليل.
+- ممنوع تأليف رواية أو رقم أو اقتباس. أي تفصيلة مش متأكد منها: سيبها برة.
+
+رد بـJSON بس، من غير أي كلام قبله أو بعده ومن غير علامات كود:
+{"title":"عنوان العمل","logline":"سطر واحد","format":"${isFilm ? "فيلم" : "مسلسل"}","sources":["المصادر بالاسم"],"notes":"نقاط الخلاف أو التحفظات، أو فاضي","episodes":[{"n":1,"title":"عنوان الحلقة","logline":"سطر","scenes":[{"n":1,"slug":"اسم المشهد","action":"اللي بيحصل في سطرين","image":"English visual prompt for the scene"}]}]}
+عدد الحلقات ${nEp} بالظبط، وعدد المشاهد في كل حلقة ${nSc} بالظبط. كل الكلام بالعربي ما عدا حقل image يكون إنجليزي.`;
+  let plan = null;
+  try {
+    const r = await geminiCall(env, [{ type: "text", text: ask }], "", null, 4000, isOwner,
+      env.GEMINI_MODEL || "gemini-3.1-flash-lite", 30000, "", "\n\nالمهمة الحالية: خطة إنتاج في صيغة JSON بس، من غير أي شرح.");
+    plan = pickJson(r && r.text);
+  } catch (e) { if (CAPTURE) CAPTURE.push(`[خطة: فشل ${String(e).slice(0, 80)}]`); }
+  if (!plan || !Array.isArray(plan.episodes) || !plan.episodes.length) {
+    await sendText(env, chatId, "مش عارف أجهز الخطة دلوقتي، جرّب تاني أو قولي الموضوع بشكل أوضح.");
+    return true;
+  }
+  try { await env.STATE.put(`series:${chatId}`, JSON.stringify(plan), { expirationTtl: 60 * 60 * 24 * 7 }); } catch (e) { if (CAPTURE) CAPTURE.push(`[خطة: حفظ فشل ${String(e).slice(0,60)}]`); }
+  await sendText(env, chatId, planText(plan));
+  const cap = Number(env.SERIES_IMG_MAX || 3);
+  const done = await sendSceneImages(env, chatId, plan, 1, cap);
+  await sendText(env, chatId,
+    `دي ${arNum(done)} صور من مشاهد الحلقة الأولى. لو عايز صور حلقة تانية قولي: «صور الحلقة ٢»\n\nأنا بجهز الخطة والسكريبت وتقطيع المشاهد والصور — تصوير الفيديو النهائي مش من ضمن اللي بقدر أعمله هنا.`);
+  return true;
+}
+
+async function handleSeriesImages(env, msg, chatId, m) {
+  let plan = null;
+  try { const raw = await env.STATE.get(`series:${chatId}`); plan = raw ? JSON.parse(raw) : null; } catch (e) { if (CAPTURE) CAPTURE.push(`[خطة: قراءة فشلت ${String(e).slice(0,60)}]`); }
+  if (!plan) {
+    await sendText(env, chatId, "مفيش خطة محفوظة. قولي الأول: «اعمل مسلسل عن …» وأنا أجهزها.");
+    return true;
+  }
+  const epNo = Number(String(m[1] || "1").replace(/[٠-٩]/g, (d) => String("٠١٢٣٤٥٦٧٨٩".indexOf(d))));
+  const cap = Number(env.SERIES_IMG_MAX || 3);
+  const done = await sendSceneImages(env, chatId, plan, epNo || 1, cap);
+  await sendText(env, chatId, done ? `دي ${arNum(done)} صور من الحلقة ${arNum(epNo || 1)}.` : `مش لاقي مشاهد للحلقة ${arNum(epNo || 1)}.`);
+  return true;
+}
+
+// ---------------------------------------------------------------- صفحات ويب
+const SITE_WORD = /(موقع|مواقع|ويب\s*سايت|لاندنج|صفحه\s*هبوط|صفحة\s*هبوط|\bwebsite\b|\bwebpage\b|\blanding\b)/i;
+const SITE_ASK = /(اعمل|اعملي|عايز|عاوز|اكتب|صمم|انشئ|أنشئ|سوّي|سوي|build|create|make|design|code)/i;
+const SITE_Q = /^\s*(ايه|إيه|أيه|احسن|أحسن|مين|فين|امتي|إمتى|ليه|ازاي|إزاي|كام|هل)\b/;
+
+async function handleSite(env, msg, chatId, isOwner) {
+  const raw = (msg.text || "").trim();
+  const brief = raw.replace(/^\/?(?:site|web|موقع)\s*/i, "").replace(/\s+/g, " ").trim();
+  const ask = `انت مصمم ويب شاطر. اعمل صفحة HTML واحدة كاملة عن: «${brief}».
+
+قواعد إلزامية:
+- ملف واحد فيه كل حاجة: <style> و<script> جواه، من غير أي ملف خارجي ومن غير CDN.
+- عربي RTL، موبايل-فرست، تصميم نضيف وسريع، ألوان هادية وتفاصيل حلوة.
+- ممنوع صور خارجية: استخدم SVG مضمّن أو تدرجات CSS.
+- كود شغال فعلاً: زرار بيعمل حاجة، تنقل داخلي، ومحتوى حقيقي مكتوب بالعربي (مش Lorem).
+
+رد بكود HTML بس من <!DOCTYPE html> لـ </html>، من غير أي كلام قبله أو بعده ومن غير علامات كود.`;
+  let html = "";
+  const siteStyle = "\n\nالمهمة الحالية: كود HTML كامل بس، من غير أي شرح.";
+  const siteParts = [{ type: "text", text: ask }];
+  const models = [...new Set([env.GEMINI_MODEL_STRONG, env.GEMINI_MODEL, "gemini-3.1-flash-lite"].filter(Boolean))];
+  for (const m of models) {
+    try {
+      const r = await geminiCall(env, siteParts, "", null, 8000, isOwner, m, 45000, "", siteStyle);
+      html = String((r && r.text) || "");
+      if (/<body/i.test(html)) break;
+    } catch (e) { if (CAPTURE) CAPTURE.push(`[موقع ${m}: ${String(e).slice(0, 70)}]`); }
+  }
+  if (!/<body/i.test(html)) {
+    try {
+      const g = await groqChat(env, siteParts, "", 6000, isOwner, undefined, 45000, "", siteStyle);
+      html = String((g && g.text) || "");
+    } catch (e) { if (CAPTURE) CAPTURE.push(`[موقع groq: ${String(e).slice(0, 70)}]`); }
+  }
+  const a = html.search(/<!DOCTYPE html>|<html/i);
+  const b = html.lastIndexOf("</html>");
+  if (a >= 0 && b > a) html = html.slice(a, b + 7);
+  if (!html || !/<body/i.test(html)) {
+    await sendText(env, chatId, "مش عارف أطلع الصفحة دلوقتي، جرّب تقولي المطلوب بشكل أوضح.");
+    return true;
+  }
+  const id = (crypto.randomUUID ? crypto.randomUUID().replace(/-/g, "") : String(Date.now())).slice(0, 12);
+  try { await env.STATE.put(`site:${id}`, html, { expirationTtl: 60 * 60 * 24 * 30 }); } catch (e) { if (CAPTURE) CAPTURE.push(`[موقع: حفظ فشل ${String(e).slice(0,60)}]`); }
+  const title = (html.match(/<title[^>]*>([^<]{1,60})<\/title>/i) || [])[1] || "الصفحة";
+  await sendText(env, chatId, `جهزت الصفحة: «${title.trim()}»\n\nاللينك:\nhttps://alnisr.alnisr.workers.dev/site/${id}\n\n(شغالة على طول، وبتبقى متاحة ٣٠ يوم)`);
+  await sendDocument(env, chatId, html, "index.html", "الملف كامل — تقدر تفتحه على أي هوست");
+  return true;
+}
+
 async function buildParts(env, msg) {
   const parts = [];
   let note = "";
@@ -1779,7 +2023,7 @@ async function handleMessageInner(env, msg) {
     return;
   }
   // حذف رسالة بالرد عليها: يرد على الرسالة ويكتب «امسح»
-  if (msg.reply_to_message && chatId === owner && /^\s*(امسح|امسحي|احذف|شيل)\s*[!.،]*\s*$/i.test(String(rawText || ""))) {
+  if (msg.reply_to_message && String(chatId) === String((env.OWNER_CHAT_ID || "").trim()) && /^\s*(امسح|امسحي|احذف|شيل)\s*[!.،]*\s*$/i.test(String(rawText || ""))) {
     try {
       await tg(env, "deleteMessage", { chat_id: chatId, message_id: msg.reply_to_message.message_id });
       await tg(env, "deleteMessage", { chat_id: chatId, message_id: msg.message_id });
@@ -2014,6 +2258,42 @@ async function handleMessageInner(env, msg) {
       ? "خلصت رسايل النهاردة في النسخة المجانية. بكرة ترجع، أو اشترك في النسر+ وكمل على طول — قولي «عايز أشترك»."
       : "وصلت لحد رسايل النهاردة. جرّب تاني بكرة.");
     return;
+  }
+
+  // ترجمة: أمر صريح (/tr أو «ترجم»)، أو رسالة محوّلة بلغة مش عربية
+  {
+    const trRaw = (msg.text || msg.caption || "").trim();
+    const trForward = !!(msg.forward_origin || msg.forward_from || msg.forward_from_chat || msg.forward_sender_name || msg.forward_date);
+    const trAsk = TR_HEAD.test(trRaw) || TR_BARE.test(trRaw) || (trForward && trRaw.length > 2 && !looksArabic(trRaw));
+    if (trAsk) {
+      if (CAPTURE) CAPTURE.push("[مسار الترجمة]");
+      await handleTranslate(env, msg, chatId, String(chatId) === String((env.OWNER_CHAT_ID || "").trim()));
+      return;
+    }
+  }
+
+  // مسلسلات وأفلام: خطة إنتاج + صور مشاهد
+  {
+    const srRaw = (msg.text || "").trim();
+    if (srRaw && !msg.photo && !msg.voice && !msg.audio && !srRaw.startsWith("/")) {
+      const own = String(chatId) === String((env.OWNER_CHAT_ID || "").trim());
+      const imgM = srRaw.match(SERIES_IMGS_RE);
+      if (imgM && /(حلقه|حلقة|مشهد|صور)/.test(srRaw) && !SERIES_Q.test(srRaw)) {
+        if (CAPTURE) CAPTURE.push("[مسار صور الحلقات]");
+        await handleSeriesImages(env, msg, chatId, imgM);
+        return;
+      }
+      if (SERIES_WORD.test(srRaw) && !SERIES_Q.test(srRaw) && (SERIES_ASK.test(srRaw) || srRaw.split(/\s+/).filter(Boolean).length <= 6)) {
+        if (CAPTURE) CAPTURE.push("[مسار مسلسل/فيلم]");
+        await handleSeries(env, msg, chatId, own);
+        return;
+      }
+      if (SITE_WORD.test(srRaw) && !SITE_Q.test(srRaw) && SITE_ASK.test(srRaw)) {
+        if (CAPTURE) CAPTURE.push("[مسار صفحة ويب]");
+        await handleSite(env, msg, chatId, own);
+        return;
+      }
+    }
   }
 
   const memKey = chatId === owner ? "memory" : `memory:${chatId}`;
@@ -2315,6 +2595,14 @@ export default {
         return json({ ok: true, ticker: await r.json() });
       } catch (e) { return json({ ok: false, error: String(e).slice(0, 200) }, 500); }
     }
+    if (url.pathname.startsWith("/site/")) {
+      const sid = url.pathname.slice(6).replace(/[^a-zA-Z0-9]/g, "");
+      let page = null;
+      try { page = sid ? await env.STATE.get(`site:${sid}`) : null; } catch (e) {}
+      if (!page) return new Response("Not found", { status: 404, headers: { "content-type": "text/plain; charset=utf-8" } });
+      return new Response(page, { headers: { "content-type": "text/html; charset=utf-8", "x-robots-tag": "noindex, nofollow", "cache-control": "no-store" } });
+    }
+
     if (url.pathname === "/healthz") {
       return json({ ok: true, build: "2026-12-16T15:31Z", model: env.GEMINI_MODEL || "gemini-3.1-flash-lite",
                     model_strong: env.GEMINI_MODEL_STRONG || "gemini-3.6-flash",
@@ -2352,7 +2640,9 @@ export default {
         return json({ ok: false }, 403);
       }
       const q = url.searchParams;
-      const text = q.get("text") || "";
+      let postText = "";
+      if (request.method === "POST") { try { postText = (await request.text()).slice(0, 4000); } catch (e) {} }
+      const text = q.get("text") || postText || "";
       const b64in = q.get("b64") || "";
       const mime = q.get("mime") || "";
       const kind = q.get("kind") || "document";
@@ -2362,6 +2652,8 @@ export default {
         text: b64in ? "" : text,
         caption: b64in ? text : "",
       };
+      if (q.get("fwd")) msg.forward_origin = { type: "channel", chat: { id: -1001234567890, title: "Test Channel", type: "channel" }, message_id: 1 };
+      if (q.get("replytext")) msg.reply_to_message = { message_id: 2, text: q.get("replytext") };
       if (b64in && kind === "photo") msg.photo = [{ file_id: "TEST", width: 1024, height: 1024, mime_type: mime, __b64: b64in }];
       else if (b64in) msg[kind] = { file_id: "TEST", file_size: Math.round((b64in.length * 3) / 4), mime_type: mime, __b64: b64in };
       const fakeSize = Number(q.get("size") || 0);
