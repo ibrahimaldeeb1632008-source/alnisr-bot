@@ -795,6 +795,7 @@ RULES:
 4ب. لو ردك السابق كان سؤال توضيحي والمستخدم رد بكلمة أو كلمتين من غير تفاصيل جديدة، ممنوع تسأل سؤال توضيحي تاني: اختار الاتجاه الأقرب وابدأ التنفيذ، أو اعرض ٣ اختيارات مرقّمة (١ ٢ ٣) يختار منها. ممنوع تكرر نفس السؤال بصيغة تانية.
 5. متكررش نفس الجمل ولا نفس القالب كل مرة.
 6. لو بعت صورة/ملف/فويس: اقراه ورد على اللي جواه على طول.
+6د. لو الطلب بيسمّي حاجة تتبني (لعبة، تطبيق، موقع، منصة، بوت، مسلسل، فيلم، كود) — دي بتتنفذ في مسار بناء مخصص. لو وصلت لك، متجاوبش بنصايح تقنية عن مكتبات أو توكنات، ومتكتبش شرح طويل: قول سطر واحد إنك بتجهزها.
 6ج. ممنوع توعد بمونتاج فيديو أو أنيميشن أو تسليم فيلم جاهز — الإمكانيات الحقيقية: خطط إنتاج وسكريبتات وتقطيع مشاهد، توليد صور، صفحات HTML، وترجمة لأي لغة. لو طلب حاجة مش متاحة قول بصراحة إنها مش متاحة هنا وقدّم أقرب حاجة متاحة.
 6b. إنت بتولّد الصور بنفسك. ممنوع تمامًا تكتب للإنسان «برومبت جاهز» أو تقوله ينسخه في Midjourney أو أي أداة تانية — لو طلب صورة قول له يبعتها كطلب عادي وإنت هتعملها.
 7. متقولش إنك بوت ولا تشرح نفسك.
@@ -1612,8 +1613,7 @@ async function handleSeries(env, msg, chatId, isOwner) {
   await sendText(env, chatId, planText(plan));
   const cap = Number(env.SERIES_IMG_MAX || 3);
   const done = await sendSceneImages(env, chatId, plan, 1, cap);
-  await sendText(env, chatId,
-    `دي ${arNum(done)} صور من مشاهد الحلقة الأولى. لو عايز صور حلقة تانية قولي: «صور الحلقة ٢»\n\nأنا بجهز الخطة والسكريبت وتقطيع المشاهد والصور — تصوير الفيديو النهائي مش من ضمن اللي بقدر أعمله هنا.`);
+  await sendText(env, chatId, `${arNum(done)} صور من الحلقة الأولى. عايز صور حلقة تانية؟ قول «صور الحلقة ٢».`);
   return true;
 }
 
@@ -1784,7 +1784,7 @@ settings.gradle.kts · build.gradle.kts · gradle.properties · app/build.gradle
   }
   const zip = zipStore(files);
   const safe = brief.slice(0, 40).replace(/[^\w\u0621-\u064A -]/g, "").trim() || "android";
-  await sendText(env, chatId, `جهزت مشروع أندرويد كامل (${useJava ? "Java" : "Kotlin"}) — ${files.length} ملف جوه ملف مضغوط.\n\nارفعه على GitHub وشغّل الـworkflow الموجود جواه، وGitHub Actions هيبني الـAPK مجانًا ويطلعلك ملف جاهز.\n\nمهم: أنا مش بجمّع الـAPK بنفسي — بقدر أكتب المشروع كامل بس، والتجميع بيحصل على GitHub.`);
+  await sendText(env, chatId, `مشروع أندرويد كامل (${useJava ? "Java" : "Kotlin"}) — ${files.length} ملف. ارفعه على GitHub وشغّل الـworkflow، وGitHub Actions يبني الـAPK مجانًا. أنا مش بجمّع الـAPK بنفسي.`);
   await sendBytes(env, chatId, zip, `${safe}.zip`, "مشروع أندرويد كامل — ارفعه على GitHub");
   return true;
 }
@@ -1842,7 +1842,7 @@ async function handleSite(env, msg, chatId, isOwner) {
     const esc = code.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
     const page = `<!DOCTYPE html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>كود البوت</title><style>body{margin:0;background:#0b0b0d;color:#efece5;font-family:system-ui,-apple-system,"Segoe UI",Tahoma,sans-serif;padding:16px}pre{white-space:pre-wrap;word-break:break-word;background:#12151b;border:1px solid rgba(201,164,76,.25);border-radius:14px;padding:14px;font-size:13px;line-height:1.7;direction:ltr;text-align:left}h1{font-size:17px;color:#e9c88a;margin:0 0 12px}</style></head><body><h1>كود البوت</h1><pre>${esc}</pre></body></html>`;
     try { await env.STATE.put(`site:${id}`, page, { expirationTtl: 60 * 60 * 24 * 30 }); } catch (e) {}
-    await sendText(env, chatId, `كتبت لك كود البوت كامل.\n\nتشغّله على أي سيرفر بايثون عندك (أو على Cloudflare Workers بعد تعديل بسيط)، وتحط التوكن مكان BOT_TOKEN.\n\nنسخة تتقرا من المتصفح:\nhttps://alnisr.alnisr.workers.dev/site/${id}/`);
+    await sendText(env, chatId, `كود البوت جاهز. شغّله ببايثون وحط التوكن مكان BOT_TOKEN.\nhttps://alnisr.alnisr.workers.dev/site/${id}/`);
     await sendDocument(env, chatId, code, "bot.py", "الكود كامل — شغّله ببايثون", "text/x-python");
     return true;
   }
@@ -1865,10 +1865,10 @@ async function handleSite(env, msg, chatId, isOwner) {
   const url = `https://alnisr.alnisr.workers.dev/site/${id}/`;
   const label = kind === "game" ? "اللعبة" : kind === "platform" ? "المنصة" : kind === "app" ? "التطبيق" : "الصفحة";
   const tail = kind === "site"
-    ? "شغالة على طول، وبتفضل متاحة ٣٠ يوم."
-    : "بتتثبت على الشاشة الرئيسية وتشتغل زي أي تطبيق. ولو عايز منها ملف APK حقيقي: انسخ اللينك وحطه في PWABuilder (خدمة مجانية) وهو بيطلعلك الـAPK جاهز.";
-  await sendText(env, chatId, `جهزت ${label}: «${String(title).trim()}»\n\nاللينك:\n${url}\n\n${tail}`);
-  await sendDocument(env, chatId, html, "index.html", `ملف ${label} كامل — يشتغل في أي متصفح`);
+    ? "متاحة ٣٠ يوم."
+    : "بتتثبت على الشاشة وتشتغل زي تطبيق. عايز APK؟ حط اللينك في PWABuilder (مجاني).";
+  await sendText(env, chatId, `${label}: «${String(title).trim()}»\n${url}\n${tail}`);
+  await sendDocument(env, chatId, html, "index.html", `${label} — الملف كامل`);
   return true;
 }
 
@@ -2261,7 +2261,15 @@ async function handleMessageInner(env, msg) {
   const quickText = (msg.text || "").trim();
 
   // الميزات اللي مش محتاجة موديل بتتنفذ بسرعة (من غير عدّاد ولا قراءات)
-  if (quickText && !quickText.startsWith("/")) {
+  // لو الطلب بيسمّي حاجة تتبني (لعبة/تطبيق/موقع/منصة/بوت/مسلسل/فيلم/كود) يروح لمسار البناء، مش لميزة تانية
+  const buildIntentEarly = (() => {
+    const t0x = String((msg.text || "")).trim();
+    if (!t0x) return false;
+    const names = /(لعبة|لعبه|تطبيق|ابليكيشن|أبليكيشن|موقع|منصه|منصة|بوت|مسلسل|فيلم|كود|برنامج|\bgame\b|\bapp\b|\bsite\b|\bplatform\b|\bbot\b|\bapk\b)/i.test(t0x);
+    const ask = /(اعمل|اعملي|عامللي|عايز|عاوز|محتاج|اكتب|صمم|انشئ|أنشئ|سوّي|سوي|\bbuild\b|\bcreate\b|\bmake\b|\bdesign\b)/i.test(t0x);
+    return names && ask;
+  })();
+  if (quickText && !quickText.startsWith("/") && !buildIntentEarly) {
     try {
       if (await features.handleFeature(env, { chatId, text, kv: env.STATE, send: (m) => sendText(env, chatId, m) })) return;
     } catch (e) { if (CAPTURE) CAPTURE.push(`[features error: ${String(e).slice(0, 160)}]`); }
