@@ -1448,7 +1448,9 @@ async function transcribe(env, parts) {
 
 // ---------------------------------------------------------------- ترجمة لأي لغة
 const TR_HEAD = /^\s*\/(?:tr|translate)(?:@\w+)?\b[\s:،,]*/i;
-const TR_BARE = /^\s*(?:ترجم|ترجملي|ترجمه|ترجمها|ترجمهالي|ترجمليها)\s*[؟!.،]*\s*$/i;
+const TR_BARE = /^\s*(?:ترجم|ترجملي|ترجمه|ترجمها|ترجمهالي|ترجمليها|ترجميلي|اترجم)\s*[؟!.،]*\s*$/i;
+// صياغة طبيعية: «ترجملي الكلام ده» / «ترجم ده» / «عايز ترجمة للنص»
+const TR_NAT = /^\s*(?:ترجم|ترجملي|ترجميلي|ترجمه|ترجمها|ترجميها|اترجم|عايز\s*ترجمه|عايز\s*ترجمة|محتاج\s*ترجمة|translate)\b/i;
 
 function looksArabic(t) {
   const x = String(t || "");
@@ -1462,7 +1464,7 @@ const TR_INSTR = "ترجم المحتوى اللي معايا للعربي (فص
 
 async function handleTranslate(env, msg, chatId, isOwner) {
   const raw = (msg.text || msg.caption || "").trim();
-  const body = raw.replace(TR_HEAD, "").trim();
+  const body = raw.replace(TR_HEAD, "").replace(TR_NAT, "").replace(/^\s*(?:لي|لى|ده|دي|الكلام\s*ده|النص\s*ده|الكلام|النص)\s*[:،-]?\s*/i, "").trim();
   let hint = "", parts = [];
   const r = msg.reply_to_message;
   if (r) {
@@ -1475,7 +1477,7 @@ async function handleTranslate(env, msg, chatId, isOwner) {
     else hint = body;
   }
   if (!hint && !parts.length) {
-    await sendText(env, chatId, "ابعتلي الرسالة اللي عايز تترجمها، أو اعمل reply عليها واكتب /tr.");
+    await sendText(env, chatId, "ابعتلي الرسالة اللي عايز تترجمها، أو اعمل رد عليها واكتب: ترجمها.");
     return true;
   }
   if (hint && !parts.length && looksArabic(hint)) {
@@ -1528,7 +1530,7 @@ function arNum(n) { const i = Number(n); return AR_NUM[i] || String(n); }
 function planText(plan) {
   const eps = Array.isArray(plan.episodes) ? plan.episodes : [];
   const out = [];
-  out.push(`🎬 «${plan.title || "من غير عنوان"}»`);
+  out.push(`«${plan.title || "من غير عنوان"}»`);
   if (plan.logline) out.push(String(plan.logline));
   out.push(`${plan.format || (eps.length > 1 ? "مسلسل" : "فيلم")} — ${arNum(eps.length)} ${eps.length > 1 ? "حلقات" : "حلقة"}`);
   if (Array.isArray(plan.sources) && plan.sources.length) out.push(`المصادر: ${plan.sources.join(" · ")}`);
@@ -1630,51 +1632,90 @@ async function handleSeriesImages(env, msg, chatId, m) {
 }
 
 // ---------------------------------------------------------------- صفحات ويب
-const SITE_WORD = /(موقع|مواقع|ويب\s*سايت|لاندنج|صفحه\s*هبوط|صفحة\s*هبوط|\bwebsite\b|\bwebpage\b|\blanding\b)/i;
+const SITE_WORD = /(موقع|مواقع|ويب\s*سايت|لاندنج|صفحه\s*هبوط|صفحة\s*هبوط|تطبيق|ابليكيشن|أبليكيشن|برنامج|لعبة|لعبه|منصة|منصه|متجر|بوت|\bwebsite\b|\bwebpage\b|\blanding\b|\bapp\b|\bapplication\b|\bgame\b|\bplatform\b|\bbot\b)/i;
 const SITE_ASK = /(اعمل|اعملي|عايز|عاوز|اكتب|صمم|انشئ|أنشئ|سوّي|سوي|build|create|make|design|code)/i;
 const SITE_Q = /^\s*(ايه|إيه|أيه|احسن|أحسن|مين|فين|امتي|إمتى|ليه|ازاي|إزاي|كام|هل)\b/;
 
 async function handleSite(env, msg, chatId, isOwner) {
   const raw = (msg.text || "").trim();
-  const brief = raw.replace(/^\/?(?:site|web|موقع)\s*/i, "").replace(/\s+/g, " ").trim();
-  const ask = `انت مصمم ويب شاطر. اعمل صفحة HTML واحدة كاملة عن: «${brief}».
+  const brief = raw.replace(/^\/?(?:site|web|app|موقع|تطبيق)\s*/i, "").replace(/\s+/g, " ").trim();
+  const isBot = /(^|\s)(بوت|bot)(\s|$)/i.test(raw) && /(بوت|bot)/i.test(raw);
+  const isGame = /(لعبة|لعبه|لعبة|\bgame\b)/i.test(raw);
+  const isPlatform = /(منصة|منصه|\bplatform\b|متجر|سوق|ماركت)/i.test(raw);
+  const isApp = /(تطبيق|ابليكيشن|أبليكيشن|برنامج|\bapp\b|\bapplication\b)/i.test(raw);
+  const kind = isBot ? "bot" : isGame ? "game" : isPlatform ? "platform" : isApp ? "app" : "site";
 
+  const base = `انت مطور شاطر. المطلوب: «${brief}».
 قواعد إلزامية:
-- ملف واحد فيه كل حاجة: <style> و<script> جواه، من غير أي ملف خارجي ومن غير CDN.
-- عربي RTL، موبايل-فرست، تصميم نضيف وسريع، ألوان هادية وتفاصيل حلوة.
-- ممنوع صور خارجية: استخدم SVG مضمّن أو تدرجات CSS.
-- كود شغال فعلاً: زرار بيعمل حاجة، تنقل داخلي، ومحتوى حقيقي مكتوب بالعربي (مش Lorem).
+- ملف واحد فيه كل حاجة، من غير أي مكتبة خارجية ولا CDN ولا صور خارجية (SVG مضمّن أو تدرجات CSS بس).
+- عربي RTL، موبايل-فرست، وشكل نضيف.
+- ممنوع أي إيموجي خالص — استخدم كلام عربي عادي أو أيقونات SVG.
+- كود شغال فعلاً مش شكل بس.`;
 
-رد بكود HTML بس من <!DOCTYPE html> لـ </html>، من غير أي كلام قبله أو بعده ومن غير علامات كود.`;
-  let html = "";
-  const siteStyle = "\n\nالمهمة الحالية: كود HTML كامل بس، من غير أي شرح.";
-  const siteParts = [{ type: "text", text: ask }];
+  const perKind = {
+    game: `اعمل لعبة HTML5 كاملة تشتغل على الموبايل بالمص واللمس: كنترول باللمس (أزرار كبيرة أو سحب)، نتيجة، أعلى نتيجة محفوظة، وإعادة اللعب. متستخدمش أي ملف صوت أو صورة خارجي.`,
+    platform: `اعمل منصة بسيطة: أصناف/أقسام، عناصر جواها، بحث وفلتر، وإضافة عنصر جديد — كل البيانات محفوظة في localStorage وبتفضل بعد ما يقفل الصفحة.`,
+    app: `اعمل تطبيق ويب كامل: هيدر، تنقل (tabs أو أزرار)، شاشات بتتبدل، وحفظ في localStorage، ووظيفة حقيقية بتشتغل (إضافة/تعديل/حذف، أو حساب، أو قائمة).`,
+    site: `اعمل صفحة تعريفية كاملة: هيدر، أقسام، ومحتوى عربي حقيقي مكتوب (مش Lorem)، وزرار بيعمل حاجة.`,
+    bot: `اعمل كود بوت تليجرام كامل بلغة بايثون، من غير أي مكتبة غير requests، شغال فعلاً: يقرا التحديثات polling، فيه توكن في متغير BOT_TOKEN، و٣ أوامر عربية مفيدة، وتعليقات بالعربي. رجّع الكود بس من غير أي شرح.`,
+  };
+
+  let outText = "";
+  const style = "\n\nالمهمة الحالية: الكود بس، من غير أي شرح.";
+  const parts = [{ type: "text", text: base + "\n" + perKind[kind] + (kind === "bot" ? "" : "\n\nرد بكود HTML بس من <!DOCTYPE html> لـ </html>.") }];
   const models = [...new Set([env.GEMINI_MODEL_STRONG, env.GEMINI_MODEL, "gemini-3.1-flash-lite"].filter(Boolean))];
   for (const m of models) {
     try {
-      const r = await geminiCall(env, siteParts, "", null, 8000, isOwner, m, 45000, "", siteStyle);
-      html = String((r && r.text) || "");
-      if (/<body/i.test(html)) break;
-    } catch (e) { if (CAPTURE) CAPTURE.push(`[موقع ${m}: ${String(e).slice(0, 70)}]`); }
+      const r = await geminiCall(env, parts, "", null, 8000, isOwner, m, 45000, "", style);
+      outText = String((r && r.text) || "");
+      if (kind === "bot" ? outText.length > 400 : (/<body/i.test(outText) && outText.length > 4500)) break;
+    } catch (e) { if (CAPTURE) CAPTURE.push(`[بناء ${m}: ${String(e).slice(0, 60)}]`); }
   }
-  if (!/<body/i.test(html)) {
+  if (kind === "bot" ? outText.length < 400 : !(/<body/i.test(outText) && outText.length > 4500)) {
     try {
-      const g = await groqChat(env, siteParts, "", 6000, isOwner, undefined, 45000, "", siteStyle);
-      html = String((g && g.text) || "");
-    } catch (e) { if (CAPTURE) CAPTURE.push(`[موقع groq: ${String(e).slice(0, 70)}]`); }
+      const g = await groqChat(env, parts, "", 6000, isOwner, undefined, 45000, "", style);
+      outText = String((g && g.text) || "");
+    } catch (e) { if (CAPTURE) CAPTURE.push(`[بناء groq: ${String(e).slice(0, 60)}]`); }
   }
+  const stripEmoji = (x) => x.replace(/[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0F}\u{2B00}-\u{2BFF}\u{1F1E6}-\u{1F1FF}]/gu, "");
+
+  if (kind === "bot") {
+    let code = stripEmoji(outText).replace(/```[a-z]*/gi, "").trim();
+    if (code.length < 400) {
+      await sendText(env, chatId, "مش عارف أكتب كود البوت دلوقتي، جرّب تقولي المطلوب بشكل أوضح.");
+      return true;
+    }
+    const id = (crypto.randomUUID ? crypto.randomUUID().replace(/-/g, "") : String(Date.now())).slice(0, 12);
+    const esc = code.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    const page = `<!DOCTYPE html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>كود البوت</title><style>body{margin:0;background:#0b0b0d;color:#efece5;font-family:system-ui,-apple-system,"Segoe UI",Tahoma,sans-serif;padding:16px}pre{white-space:pre-wrap;word-break:break-word;background:#12151b;border:1px solid rgba(201,164,76,.25);border-radius:14px;padding:14px;font-size:13px;line-height:1.7;direction:ltr;text-align:left}h1{font-size:17px;color:#e9c88a;margin:0 0 12px}</style></head><body><h1>كود البوت</h1><pre>${esc}</pre></body></html>`;
+    try { await env.STATE.put(`site:${id}`, page, { expirationTtl: 60 * 60 * 24 * 30 }); } catch (e) {}
+    await sendText(env, chatId, `كتبت لك كود البوت كامل.\n\nتشغّله على أي سيرفر بايثون عندك (أو على Cloudflare Workers بعد تعديل بسيط)، وتحط التوكن مكان BOT_TOKEN.\n\nنسخة تتقرا من المتصفح:\nhttps://alnisr.alnisr.workers.dev/site/${id}/`);
+    await sendDocument(env, chatId, code, "bot.py", "الكود كامل — شغّله ببايثون", "text/x-python");
+    return true;
+  }
+
+  let html = outText;
   const a = html.search(/<!DOCTYPE html>|<html/i);
   const b = html.lastIndexOf("</html>");
   if (a >= 0 && b > a) html = html.slice(a, b + 7);
+  html = stripEmoji(html);
   if (!html || !/<body/i.test(html)) {
-    await sendText(env, chatId, "مش عارف أطلع الصفحة دلوقتي، جرّب تقولي المطلوب بشكل أوضح.");
+    await sendText(env, chatId, "مش عارف أطلع المطلوب دلوقتي، جرّب تقولي المطلوب بشكل أوضح.");
     return true;
   }
   const id = (crypto.randomUUID ? crypto.randomUUID().replace(/-/g, "") : String(Date.now())).slice(0, 12);
-  try { await env.STATE.put(`site:${id}`, html, { expirationTtl: 60 * 60 * 24 * 30 }); } catch (e) { if (CAPTURE) CAPTURE.push(`[موقع: حفظ فشل ${String(e).slice(0,60)}]`); }
-  const title = (html.match(/<title[^>]*>([^<]{1,60})<\/title>/i) || [])[1] || "الصفحة";
-  await sendText(env, chatId, `جهزت الصفحة: «${title.trim()}»\n\nاللينك:\nhttps://alnisr.alnisr.workers.dev/site/${id}\n\n(شغالة على طول، وبتبقى متاحة ٣٠ يوم)`);
-  await sendDocument(env, chatId, html, "index.html", "الملف كامل — تقدر تفتحه على أي هوست");
+  const title = (html.match(/<title[^>]*>([^<]{1,60})<\/title>/i) || [])[1] || (kind === "game" ? "لعبتي" : kind === "app" ? "تطبيقي" : "الصفحة");
+  const pwaTags = `<link rel="manifest" href="/site/${id}/manifest.webmanifest"><meta name="theme-color" content="#0b0b0d"><meta name="mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-capable" content="yes"><script>if("serviceWorker" in navigator){navigator.serviceWorker.register("/site/${id}/sw.js",{scope:"/site/${id}/"}).catch(function(){})}</script>`;
+  if (/<\/head>/i.test(html)) html = html.replace(/<\/head>/i, pwaTags + "</head>");
+  else html = pwaTags + html;
+  try { await env.STATE.put(`site:${id}`, html, { expirationTtl: 60 * 60 * 24 * 30 }); } catch (e) { if (CAPTURE) CAPTURE.push(`[حفظ فشل ${String(e).slice(0, 50)}]`); }
+  const url = `https://alnisr.alnisr.workers.dev/site/${id}/`;
+  const label = kind === "game" ? "اللعبة" : kind === "platform" ? "المنصة" : kind === "app" ? "التطبيق" : "الصفحة";
+  const tail = kind === "site"
+    ? "شغالة على طول، وبتفضل متاحة ٣٠ يوم."
+    : "بتشتغل في المتصفح على الموبايل، وتقدر تثبتها على الشاشة من «إضافة إلى الشاشة الرئيسية». دي نسخة ويب — لو عايز APK بعدين بنلفها بأداة تحويل.";
+  await sendText(env, chatId, `جهزت ${label}: «${String(title).trim()}»\n\nاللينك:\n${url}\n\n${tail}`);
+  await sendDocument(env, chatId, html, "index.html", `ملف ${label} كامل — يشتغل في أي متصفح`);
   return true;
 }
 
@@ -2264,7 +2305,7 @@ async function handleMessageInner(env, msg) {
   {
     const trRaw = (msg.text || msg.caption || "").trim();
     const trForward = !!(msg.forward_origin || msg.forward_from || msg.forward_from_chat || msg.forward_sender_name || msg.forward_date);
-    const trAsk = TR_HEAD.test(trRaw) || TR_BARE.test(trRaw) || (trForward && trRaw.length > 2 && !looksArabic(trRaw));
+    const trAsk = TR_HEAD.test(trRaw) || TR_BARE.test(trRaw) || TR_NAT.test(trRaw) || (trForward && trRaw.length > 2 && !looksArabic(trRaw));
     if (trAsk) {
       if (CAPTURE) CAPTURE.push("[مسار الترجمة]");
       await handleTranslate(env, msg, chatId, String(chatId) === String((env.OWNER_CHAT_ID || "").trim()));
@@ -2596,10 +2637,26 @@ export default {
       } catch (e) { return json({ ok: false, error: String(e).slice(0, 200) }, 500); }
     }
     if (url.pathname.startsWith("/site/")) {
-      const sid = url.pathname.slice(6).replace(/[^a-zA-Z0-9]/g, "");
+      const segs = url.pathname.slice(6).split("/");
+      const sid = (segs[0] || "").replace(/[^a-zA-Z0-9]/g, "");
+      const sub = segs[1] || "";
       let page = null;
       try { page = sid ? await env.STATE.get(`site:${sid}`) : null; } catch (e) {}
       if (!page) return new Response("Not found", { status: 404, headers: { "content-type": "text/plain; charset=utf-8" } });
+      if (!sub && !url.pathname.endsWith("/")) {
+        return Response.redirect(`https://${url.host}/site/${sid}/`, 302);
+      }
+      if (sub === "manifest.webmanifest") {
+        const t = ((page.match(/<title[^>]*>([^<]{1,60})<\/title>/i) || [])[1] || "تطبيقي").trim();
+        const icon = "data:image/svg+xml," + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192"><rect width="192" height="192" rx="36" fill="#0b0b0d"/><text x="96" y="126" font-size="96" text-anchor="middle" fill="#e9c88a">🦅</text></svg>');
+        const man = { name: t, short_name: t.slice(0, 12), start_url: `/site/${sid}/`, scope: `/site/${sid}/`, display: "standalone", background_color: "#0b0b0d", theme_color: "#0b0b0d", dir: "rtl", lang: "ar", icons: [{ src: icon, sizes: "192x192", type: "image/svg+xml", purpose: "any" }] };
+        return new Response(JSON.stringify(man), { headers: { "content-type": "application/manifest+json; charset=utf-8", "cache-control": "no-store" } });
+      }
+      if (sub === "sw.js") {
+        const sw = `const C="site-${sid}";self.addEventListener("install",()=>self.skipWaiting());self.addEventListener("activate",e=>e.waitUntil(self.clients.claim()));self.addEventListener("fetch",e=>{if(e.request.method!=="GET")return;e.respondWith(caches.open(C).then(c=>c.match(e.request).then(r=>r||fetch(e.request).then(n=>{try{c.put(e.request,n.clone())}catch(_){}return n}).catch(()=>r))))});`;
+        return new Response(sw, { headers: { "content-type": "application/javascript; charset=utf-8", "cache-control": "no-store" } });
+      }
+      if (sub && sub !== "") return new Response("Not found", { status: 404 });
       return new Response(page, { headers: { "content-type": "text/html; charset=utf-8", "x-robots-tag": "noindex, nofollow", "cache-control": "no-store" } });
     }
 
