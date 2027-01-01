@@ -1461,12 +1461,44 @@ function looksArabic(t) {
   return letters > 0 && ar / letters > 0.5;
 }
 
-const TR_INSTR = "ترجم المحتوى اللي معايا للعربي (فصحى سهلة ومباشرة). لو فيه صورة فيها كلام: اقرا الكلام اللي جواها الأول وبعدين اترجمه. اكتب الترجمة بس، من غير مقدمات ولا تعليق ولا شرح، وحافظ على الأسطر والتنسيق.";
+const TR_INSTR = "ترجم المحتوى اللي معايا. لو فيه صورة فيها كلام: اقرا الكلام اللي جواها الأول وبعدين اترجمه. اكتب الترجمة بس، من غير مقدمات ولا تعليق ولا شرح، وحافظ على الأسطر والتنسيق.";
+
+// اللغة المطلوبة في الترجمة — الافتراضي للعربي، وأي لغة يتسمّى تتعامل
+const TR_LANGS = [
+  [/انجليز|إنجليز|انكليز|\benglish\b|\benglish\b/i, "الإنجليزية", "English"],
+  [/فرنس|\bfrench\b/i, "الفرنسية", "French"],
+  [/المان|ألمان|\bgerman\b/i, "الألمانية", "German"],
+  [/تركي|\bturkish\b/i, "التركية", "Turkish"],
+  [/اسبان|إسبان|\bspanish\b/i, "الإسبانية", "Spanish"],
+  [/ايطال|إيطال|\bitalian\b/i, "الإيطالية", "Italian"],
+  [/روسي|\brussian\b/i, "الروسية", "Russian"],
+  [/عبري|عبراني|\bhebrew\b/i, "العبرية", "Hebrew"],
+  [/فارسي|\bpersian\b|\bfarsi\b/i, "الفارسية", "Persian"],
+  [/اوردو|أوردو|\burdu\b/i, "الأوردو", "Urdu"],
+  [/هندي|\bhindi\b/i, "الهندية", "Hindi"],
+  [/صيني|\bchinese\b/i, "الصينية", "Chinese"],
+  [/ياباني|\bjapanese\b/i, "اليابانية", "Japanese"],
+  [/كوري|\bkorean\b/i, "الكورية", "Korean"],
+  [/برتغالي|\bportuguese\b/i, "البرتغالية", "Portuguese"],
+  [/هولندي|\bdutch\b/i, "الهولندية", "Dutch"],
+  [/يوناني|\bgreek\b/i, "اليونانية", "Greek"],
+  [/سويدي|\bswedish\b/i, "السويدية", "Swedish"],
+  [/بولندي|\bpolish\b/i, "البولندية", "Polish"],
+  [/اوكراني|أوكراني|\bukrainian\b/i, "الأوكرانية", "Ukrainian"],
+];
+function trTarget(raw) {
+  for (const [re, ar, en] of TR_LANGS) if (re.test(raw)) return { ar, en };
+  return null;
+}
 
 async function handleTranslate(env, msg, chatId, isOwner) {
 
   const raw = (msg.text || msg.caption || "").trim();
-  const body = raw.replace(TR_HEAD, "").replace(TR_NAT, "").replace(/^\s*(?:لي|لى|ده|دي|الكلام\s*ده|النص\s*ده|الكلام|النص)\s*[:،-]?\s*/i, "").trim();
+  const tgt = trTarget(raw);
+  const body = raw.replace(TR_HEAD, "").replace(TR_NAT, "")
+    .replace(/^\s*(?:لي|لى|ده|دي|الكلام\s*ده|النص\s*ده|الكلام|النص)\s*[:،-]?\s*/i, "")
+    .replace(/(?:الي|إلى|لـ|ل)?\s*(?:الانجليزي|الإنجليزي|الانجليزية|الإنجليزية|العربي|العربية|الفرنسي|الفرنسية|الالماني|الألماني|التركي|التركية|الاسباني|الإسباني|الروسي|الروسي|الصيني|الياباني|الكوري|الفارسي|الاوردو|الأوردو|الهندي|العبري|البرتغالي|الايطالي|الإيطالي|اليوناني|الهولندي|السويدي|البولندي|الاوكراني|الأوكراني|english|french|german|turkish|spanish|italian|russian|hebrew|persian|urdu|hindi|chinese|japanese|korean|portuguese|dutch|greek|swedish|polish|ukrainian)\s*[.!،]?\s*$/i, "")
+    .trim();
   let hint = "", parts = [];
   const r = msg.reply_to_message;
   if (r) {
@@ -1482,12 +1514,15 @@ async function handleTranslate(env, msg, chatId, isOwner) {
     await sendText(env, chatId, "ابعتلي الرسالة اللي عايز تترجمها، أو اعمل رد عليها واكتب: ترجمها.");
     return true;
   }
-  if (hint && !parts.length && looksArabic(hint)) {
-    await sendText(env, chatId, "الكلام ده عربي أصلاً، مش محتاج ترجمة.");
+  const toEnglish = tgt && tgt.en !== "Arabic";
+  if (hint && !parts.length && looksArabic(hint) && !toEnglish) {
+    await sendText(env, chatId, "الكلام ده عربي أصلاً. قولي عايزه بأي لغة وأنا أترجمه.");
     return true;
   }
-  if (!CAPTURE && (parts.length || hint.length > 300)) { try { await sendText(env, chatId, "ثانية…"); } catch (e) {} }
-  const ask = hint ? `${TR_INSTR}\n\nالنص:\n${hint}` : TR_INSTR;
+  if (!CAPTURE) { try { await sendText(env, chatId, "ثانية…"); } catch (e) {} }
+  const dest = toEnglish ? tgt.en : "Arabic";
+  const instr = TR_INSTR + ` اترجم للغة ${dest} بس.`;
+  const ask = hint ? `${instr}\n\nالنص:\n${hint}` : instr;
   const style = "\n\nالمهمة الحالية: ترجمة فقط. متردش على الكلام اللي جواك ومتعلّقش عليه، اترجمه للعربي وخلاص.";
   let out = null;
   try {
@@ -1557,22 +1592,25 @@ async function sendSceneImages(env, chatId, plan, epNo, cap) {
   const scenes = (Array.isArray(ep.scenes) ? ep.scenes : []).slice(0, cap);
   let done = 0;
   for (const scn of scenes) {
-    let promptEn = String(scn.image || "").trim();
-    if (!promptEn || /[\u0600-\u06FF]/.test(promptEn)) {
-      try {
-        const tr = await geminiCall(env, [{ type: "text", text:
-          `Write ONE short English image prompt (max 25 words, English letters only) for this scene: ${scn.action || scn.slug || ""}` }],
-          "", null, 100, false, env.GEMINI_MODEL || "gemini-3.1-flash-lite", 8000);
-        promptEn = String(tr.text || "").replace(/^["'\s]+|["'\s]+$/g, "").slice(0, 300);
-      } catch (e) { promptEn = ""; }
-    }
+    const ctx = `${plan.title || ""} — ${ep.title || ""}: ${ep.logline || ""}`;
+    const sceneSrc = `${scn.slug || ""}: ${scn.action || ""}`;
+    let promptEn = "";
+    try {
+      const tr = await geminiCall(env, [{ type: "text", text:
+        `You write image prompts for a film storyboard. Build ONE English prompt (max 35 words, English letters only) ONLY from this scene, keeping its place, period, people and objects. Never add anything modern.\nStory: ${ctx}\nScene: ${sceneSrc}\nReturn the prompt alone.` }],
+        "", null, 120, false, env.GEMINI_MODEL || "gemini-3.1-flash-lite", 9000);
+      promptEn = String(tr.text || "").replace(/^["'\s]+|["'\s]+$/g, "").slice(0, 300);
+    } catch (e) { promptEn = ""; }
+    if (!promptEn || /[\u0600-\u06FF]/.test(promptEn)) promptEn = String(scn.image || "").trim();
     if (!promptEn || /[\u0600-\u06FF]/.test(promptEn)) continue;
+    promptEn += ", cinematic period-accurate still, historically correct clothing and architecture, natural light, no modern objects, no electronics, no cars, no text, no watermark, no logos";
+    if (/نبي|رسول|صحاب|عليه السلام|الخلفاء الراشدين/.test(`${plan.title || ""} ${ctx} ${sceneSrc}`)) promptEn += ", no human faces";
     try {
       const b64 = await genImage(env, promptEn + ", cinematic still, highly detailed", 4);
       const cap2 = `الحلقة ${arNum(ep.n)} · مشهد ${arNum(scn.n)}\n${scn.slug || ""}`;
       const ok = await sendPhoto(env, chatId, b64, cap2);
       if (ok) done++;
-      if (CAPTURE) CAPTURE.push(`[صورة مشهد ${scn.n}]`);
+      if (CAPTURE) CAPTURE.push(`[صورة مشهد ${scn.n} · ${promptEn.slice(0, 160)}]`);
     } catch (e) {
       if (CAPTURE) CAPTURE.push(`[فشل صورة مشهد ${scn.n}: ${String(e).slice(0, 80)}]`);
     }
@@ -1605,9 +1643,19 @@ async function handleSeries(env, msg, chatId, isOwner) {
 عدد الحلقات ${nEp} بالظبط، وعدد المشاهد في كل حلقة ${nSc} بالظبط. كل الكلام بالعربي ما عدا حقل image يكون إنجليزي.`;
   let plan = null;
   try {
-    const r = await geminiCall(env, [{ type: "text", text: ask }], "", null, 4000, isOwner,
-      env.GEMINI_MODEL || "gemini-3.1-flash-lite", 30000, "", "\n\nالمهمة الحالية: خطة إنتاج في صيغة JSON بس، من غير أي شرح.");
+    let r = null;
+    try {
+      r = await geminiCall(env, [{ type: "text", text: ask }], "", null, 4000, isOwner,
+        env.GEMINI_MODEL_STRONG || env.GEMINI_MODEL || "gemini-3.1-flash-lite", 40000, "", "\n\nالمهمة الحالية: خطة إنتاج في صيغة JSON بس، من غير أي شرح.");
+    } catch (e) { if (CAPTURE) CAPTURE.push(`[خطة strong: ${String(e).slice(0, 60)}]`); }
     plan = pickJson(r && r.text);
+    if (!plan) {
+      try {
+        r = await geminiCall(env, [{ type: "text", text: ask }], "", null, 4000, isOwner,
+          env.GEMINI_MODEL || "gemini-3.1-flash-lite", 30000, "", "\n\nالمهمة الحالية: خطة إنتاج في صيغة JSON بس، من غير أي شرح.");
+        plan = pickJson(r && r.text);
+      } catch (e) { if (CAPTURE) CAPTURE.push(`[خطة fast: ${String(e).slice(0, 60)}]`); }
+    }
   } catch (e) { if (CAPTURE) CAPTURE.push(`[خطة: فشل ${String(e).slice(0, 80)}]`); }
   if (!plan || !Array.isArray(plan.episodes) || !plan.episodes.length) {
     await sendText(env, chatId, "مش عارف أجهز الخطة دلوقتي، جرّب تاني أو قولي الموضوع بشكل أوضح.");
@@ -1769,7 +1817,7 @@ settings.gradle.kts · build.gradle.kts · gradle.properties · app/build.gradle
   let out = "";
   const style = "\n\nالمهمة الحالية: ملفات المشروع بس بالصيغة المطلوبة، من غير أي شرح.";
   const parts = [{ type: "text", text: ask }];
-  const models = [...new Set([env.GEMINI_MODEL, env.GEMINI_MODEL_STRONG, "gemini-3.1-flash-lite"].filter(Boolean))];
+  const models = [...new Set([env.GEMINI_MODEL_STRONG, env.GEMINI_MODEL, "gemini-3.1-flash-lite"].filter(Boolean))];
   for (const m of models) {
     try {
       const r = await geminiCall(env, parts, "", null, 9000, isOwner, m, 50000, "", style);
@@ -1826,18 +1874,26 @@ async function handleSite(env, msg, chatId, isOwner) {
   let outText = "";
   const style = "\n\nالمهمة الحالية: الكود بس، من غير أي شرح.";
   const parts = [{ type: "text", text: base + "\n" + perKind[kind] + (kind === "bot" ? "" : "\n\nرد بكود HTML بس من <!DOCTYPE html> لـ </html>.") }];
-  const models = [...new Set([env.GEMINI_MODEL, env.GEMINI_MODEL_STRONG, "gemini-3.1-flash-lite"].filter(Boolean))];
+  // نجرب السريع الأول؛ لو الناتج رفيع نجرّب الموديلات التقيلة ونحتفظ بأحسن نتيجة
+  const models = [...new Set([env.GEMINI_MODEL, env.GEMINI_MODEL_STRONG, env.GEMINI_MODEL_FALLBACK, "gemini-3.1-flash-lite"].filter(Boolean))];
+  let best = "";
   for (const m of models) {
     try {
-      const r = await geminiCall(env, parts, "", null, 8000, isOwner, m, 45000, "", style);
-      outText = String((r && r.text) || "");
-      if (kind === "bot" ? outText.length > 400 : (/<body/i.test(outText) && outText.length > 2200)) break;
+      const r = await geminiCall(env, parts, "", null, 8000, isOwner, m, 18000, "", style);
+      const cand = String((r && r.text) || "");
+      const ok = kind === "bot" ? cand.length > 400 : /<body/i.test(cand);
+      if (ok && cand.length > best.length) best = cand;
+      const enough = kind === "bot" ? best.length > 1200 : best.length > 6000;
+      if (enough) break;
     } catch (e) { if (CAPTURE) CAPTURE.push(`[بناء ${m}: ${String(e).slice(0, 60)}]`); }
   }
-  if (kind === "bot" ? outText.length < 400 : !(/<body/i.test(outText) && outText.length > 2200)) {
+  outText = best;
+  const thin = kind === "bot" ? outText.length < 1200 : !(/<body/i.test(outText) && outText.length > 6000);
+  if (thin) {
     try {
-      const g = await groqChat(env, parts, "", 6000, isOwner, undefined, 45000, "", style);
-      outText = String((g && g.text) || "");
+      const g = await groqChat(env, parts, "", 6000, isOwner, env.GROQ_MODEL || "qwen/qwen3.8-27b", 45000, "", style);
+      const cand = String((g && g.text) || "");
+      if ((kind === "bot" ? cand.length > 400 : /<body/i.test(cand)) && cand.length > outText.length) outText = cand;
     } catch (e) { if (CAPTURE) CAPTURE.push(`[بناء groq: ${String(e).slice(0, 60)}]`); }
   }
   const stripEmoji = (x) => x.replace(/[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0F}\u{2B00}-\u{2BFF}\u{1F1E6}-\u{1F1FF}]/gu, "");
@@ -2186,6 +2242,7 @@ function isGreeting(text) {
   return false;
 }
 
+const SEEN_MEM = new Map();   // حماية من إعادة إرسال نفس التحديث من تليجرام
 const META_HINT = /(اشتراك|اشترك|باقات|باقه|حالتي|حسابي|حدود|فاضل|صوت|فويس|voice|موديل|مساعد|help|ساعدني|غيّر|غير|بدّل|بدل)/;
 
 const HELP = "أنا النسر العظيم، مساعدك الشخصي هنا.\nابعتلي أي حاجة: كلام، صورة، فويس، ملف، أو لينك وأنا أرد عليك.\n\nعايز تشترك أو تعرف باقاتك؟ اسألني عادي.\nعايز تغيّر الصوت أو الموديل أو تعرف حدودك؟ قولي وأنا أظبطها.\nعايز نبدأ كلام من الأول؟ قول «ابدأ من جديد».";
@@ -2406,7 +2463,11 @@ async function handleMessageInner(env, msg) {
   // منع تكرار نفس الرسالة (تليجرام بيعيدها لو الرد اتأخر)
   if (msg.message_id) {
     const key = `seen:${chatId}:${msg.message_id}`;
-    if (await kv.get(key)) return;
+    const nowMs = Date.now();
+    for (const [k, ts] of SEEN_MEM) { if (nowMs - ts > 10 * 60 * 1000) SEEN_MEM.delete(k); }
+    if (SEEN_MEM.has(key)) return;                       // نفس التحديث اتعالج في نفس الـisolate
+    SEEN_MEM.set(key, nowMs);
+    try { if (await kv.get(key)) return; } catch (e) {}   // KV للاحتياط (ممكن يتأخر)
     try { await kv.put(key, "1", { expirationTtl: 86400 }); } catch (e) {}
   }
 
