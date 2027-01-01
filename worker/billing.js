@@ -83,6 +83,13 @@ export function cfg(env) {
   };
 }
 
+/** هل المستخدم من مصر؟ بنعتمد على لغة واجهة تليجرام: عربي = نفترض مصر، وغير العربي = برة مصر. */
+export function isEgypt(from) {
+  const lc = String(from && from.language_code ? from.language_code : "").toLowerCase();
+  if (!lc) return true;
+  return lc.startsWith("ar");
+}
+
 /** باقة بالمعرّف، أو أول باقة لو مش موجود. */
 function planOf(c, id) {
   return c.plans.find((p) => p.id === id) || c.plans[0];
@@ -296,7 +303,7 @@ export async function status(env, chatId) {
 
 // ---------------------------------------------------------------- texts
 
-const PAY = (c) => {
+const PAY = (c, eg = true) => {
   const starsLine = c.starsEnabled
     ? `\n2) تليجرام ستارز — ${c.priceStars} ⭐ من جوّه تليجرام.`
     : "";
@@ -312,9 +319,9 @@ ${plansLines}
 *النسر+:* مفيش حد على عدد الرسايل (فيه سقف أمان عالي جدًا ضد السبام بس)، والردود أطول، والفويس متاح حسب المتوفر في اليوم (صوت واحد ثابت للجميع، ولسه بيتظبط).
 
 *طريقة الدفع:*
-1) فودافون كاش — حوّل مبلغ الباقة على الرقم ده:
+${eg ? `1) فودافون كاش — حوّل مبلغ الباقة على الرقم ده:
 \`${c.vfNumber || "(لسه مش متظبط)"}\`
-وبعد التحويل اضغط زر «حوّلت ✅» بتاع نفس الباقة تحت.${starsLine}`;
+وبعد التحويل اضغط زر «حوّلت ✅» بتاع نفس الباقة تحت.` : "الدفع بفودافون كاش متاح جوه مصر بس. لو انت برة مصر كلّم صاحب البوت ونظبطها معاك."}${starsLine}`;
 };
 
 const UPGRADE_HINT = "خلصت رسايل النهاردة في النسخة المجانية. بكرة ترجع، أو اشترك في النسر+ وكمل على طول — قولي «عايز أشترك».";
@@ -335,15 +342,20 @@ const SUPPORT = (c) => (c.support
 
 // ---------------------------------------------------------------- commands
 
-async function cmdSubscribe(env, chatId) {
+async function cmdSubscribe(env, chatId, from) {
   const c = cfg(env);
+  const eg = isEgypt(from);
   const s = await sub(env, chatId);
   if (s.plan === "plus") {
     await send(env, chatId, `انت مشترك في النسر+ لحد ${arDate(s.until)} ✅\nلو عايز تعرف باقي كام يوم قولي «اشتراكي فاضل كام».`);
     return;
   }
+  if (!eg) {
+    await send(env, chatId, "الدفع بفودافون كاش متاح جوه مصر بس، ومش بناخد دفع من برة مصر دلوقتي. لو انت مصري وبرة البلد كلّم صاحب البوت ونظبطها معاك.");
+    return;
+  }
   const rows = [];
-  if (c.vfNumber) {
+  if (c.vfNumber && eg) {
     for (const p of c.plans) {
       rows.push([{ text: `${p.label} — ${p.egp} ج · حوّلت ✅`, callback_data: `sent:${p.id}` }]);
     }
@@ -353,7 +365,7 @@ async function cmdSubscribe(env, chatId) {
     await send(env, chatId, "الدفع لسه مش متظبط. كلّمني بعد شوية.");
     return;
   }
-  await send(env, chatId, PAY(c), { parse_mode: "Markdown", reply_markup: { inline_keyboard: rows } });
+  await send(env, chatId, PAY(c, eg), { parse_mode: "Markdown", reply_markup: { inline_keyboard: rows } });
 }
 
 async function cmdStatus(env, chatId) {
@@ -374,8 +386,9 @@ async function cmdStatus(env, chatId) {
   await send(env, chatId, `النسخة المجانية: فاضل النهاردة ${st.textLeft} من ${st.textLimit} رسالة.\nالفويس: حسب المتاح في اليوم — لو الحصة فيها مكان هيرد صوت، وإلا هيرد كتابة.\nعايز حدود أعلى؟ قولي «عايز أشترك» وأنا أوريك الباقات.`);
 }
 
-async function startVodafone(env, chatId, plan) {
+async function startVodafone(env, chatId, plan, from) {
   const c = cfg(env);
+  if (!isEgypt(from)) { await send(env, chatId, "الدفع بفودافون كاش متاح جوه مصر بس. لو انت برة مصر كلّم صاحب البوت ونظبطها معاك."); return; }
   const p = plan || planOf(c, null);
   if (!c.vfNumber) {
     await send(env, chatId, "الدفع بفودافون كاش لسه مش متظبط. جرّب تليجرام ستارز.");
@@ -621,7 +634,7 @@ export async function handleUpdate(env, update) {
     const owner = await ownerOf(env);
     await tg(env, "answerCallbackQuery", { callback_query_id: cb.id });
 
-    if (data === "pay:vf") { await startVodafone(env, fromId, planOf(c, null)); return true; }
+    if (data === "pay:vf") { await startVodafone(env, fromId, planOf(c, null), cb.from); return true; }
     if (data === "pay:sent" || data.startsWith("sent:")) {
       const plan = planOf(c, data.split(":")[1]);
       await setAwaiting(env, fromId, plan);
@@ -669,9 +682,9 @@ export async function checkAccess(env, msg) {
   }
   if (text.startsWith("/terms")) { await send(env, chatId, TERMS(c)); return { allowed: false, handled: true }; }
   if (text.startsWith("/support")) { await send(env, chatId, SUPPORT(c)); return { allowed: false, handled: true }; }
-  if (text.startsWith("/subscribe")) { await cmdSubscribe(env, chatId); return { allowed: false, handled: true }; }
+  if (text.startsWith("/subscribe")) { await cmdSubscribe(env, chatId, msg.from); return { allowed: false, handled: true }; }
   if (text.startsWith("/mystatus")) { await cmdStatus(env, chatId); return { allowed: false, handled: true }; }
-  if (text.startsWith("/plans")) { await cmdSubscribe(env, chatId); return { allowed: false, handled: true }; }
+  if (text.startsWith("/plans")) { await cmdSubscribe(env, chatId, msg.from); return { allowed: false, handled: true }; }
 
   if (isOwner) {
     if (text.startsWith("/grant") || text.startsWith("/revoke")) {
