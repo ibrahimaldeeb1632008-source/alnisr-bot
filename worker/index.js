@@ -1636,6 +1636,158 @@ const SITE_WORD = /(موقع|مواقع|ويب\s*سايت|لاندنج|صفحه\
 const SITE_ASK = /(اعمل|اعملي|عايز|عاوز|اكتب|صمم|انشئ|أنشئ|سوّي|سوي|build|create|make|design|code)/i;
 const SITE_Q = /^\s*(ايه|إيه|أيه|احسن|أحسن|مين|فين|امتي|إمتى|ليه|ازاي|إزاي|كام|هل)\b/;
 
+// ---------------------------------------------------------------- مشاريع أندرويد (APK)
+const CRC_T = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
+function crc32(u8) { let c = 0xFFFFFFFF; for (let i = 0; i < u8.length; i++) c = CRC_T[(c ^ u8[i]) & 0xFF] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; }
+function zipStore(files) {
+  const TE = new TextEncoder(), chunks = [], central = [];
+  let offset = 0;
+  for (const [name, text] of files) {
+    const data = TE.encode(String(text)), nameB = TE.encode(name), crc = crc32(data);
+    const lh = new Uint8Array(30), dv = new DataView(lh.buffer);
+    dv.setUint32(0, 0x04034b50, true); dv.setUint16(4, 20, true); dv.setUint16(6, 0x0800, true);
+    dv.setUint16(8, 0, true); dv.setUint16(10, 0, true); dv.setUint16(12, 0, true);
+    dv.setUint32(14, crc, true); dv.setUint32(18, data.length, true); dv.setUint32(22, data.length, true);
+    dv.setUint16(26, nameB.length, true); dv.setUint16(28, 0, true);
+    chunks.push(lh, nameB, data);
+    const ch = new Uint8Array(46), cv = new DataView(ch.buffer);
+    cv.setUint32(0, 0x02014b50, true); cv.setUint16(4, 20, true); cv.setUint16(6, 20, true);
+    cv.setUint16(8, 0x0800, true); cv.setUint16(10, 0, true); cv.setUint16(12, 0, true); cv.setUint16(14, 0, true);
+    cv.setUint32(16, crc, true); cv.setUint32(20, data.length, true); cv.setUint32(24, data.length, true);
+    cv.setUint16(28, nameB.length, true); cv.setUint16(30, 0, true); cv.setUint16(32, 0, true);
+    cv.setUint16(34, 0, true); cv.setUint16(36, 0, true); cv.setUint32(38, 0, true);
+    cv.setUint32(42, offset, true);
+    central.push(ch, nameB);
+    offset += 30 + nameB.length + data.length;
+  }
+  let cdSize = 0; for (const c of central) cdSize += c.length;
+  const end = new Uint8Array(22), ev = new DataView(end.buffer);
+  ev.setUint32(0, 0x06054b50, true); ev.setUint16(4, 0, true); ev.setUint16(6, 0, true);
+  ev.setUint16(8, files.length, true); ev.setUint16(10, files.length, true);
+  ev.setUint32(12, cdSize, true); ev.setUint32(16, offset, true); ev.setUint16(20, 0, true);
+  const all = [...chunks, ...central, end];
+  let total = 0; for (const a of all) total += a.length;
+  const out = new Uint8Array(total); let p = 0;
+  for (const a of all) { out.set(a, p); p += a.length; }
+  return out;
+}
+
+async function sendBytes(env, chatId, bytes, filename, caption = "", mime = "application/zip") {
+  if (CAPTURE) { CAPTURE.push(`[ملف ${filename} ${bytes.length} bytes] ${caption}`.trim()); return true; }
+  const form = new FormData();
+  form.append("chat_id", String(chatId));
+  if (caption) form.append("caption", String(caption).slice(0, 900));
+  form.append("document", new Blob([bytes], { type: mime }), filename);
+  const res = await fetch(`${TG_API(env)}/sendDocument`, { method: "POST", body: form });
+  const out = await res.json().catch(() => ({ ok: false }));
+  return !!out.ok;
+}
+
+const NATIVE_RE = /(\bapk\b|أندرويد|اندرويد|\bandroid\b|كوتلن|kotlin|جافا|\bjava\b|تطبيق أصلي|\bnative\b)/i;
+
+// ---------------------------------------------------------------- كتابة كود بأي لغة
+const LANG_MAP = [
+  [/\b(c\+\+|cpp|cplusplus)\b|سي\s*بلس\s*بلس/i, "C++", "main.cpp", "g++ main.cpp -o app ثم ./app"],
+  [/\bpython\b|بايثون|بايثون٣/i, "Python", "main.py", "python main.py"],
+  [/\bkotlin\b|كوتلن/i, "Kotlin", "Main.kt", "kotlinc Main.kt -include-runtime -d app.jar ثم java -jar app.jar"],
+  [/\bjava\b|جافا/i, "Java", "Main.java", "javac Main.java ثم java Main"],
+  [/\bc#\b|csharp|سي\s*شارب|دوت\s*نت/i, "C#", "Program.cs", "dotnet run"],
+  [/\brust\b|رست/i, "Rust", "main.rs", "cargo run أو rustc main.rs"],
+  [/\btypescript\b|تايب\s*سكريبت/i, "TypeScript", "main.ts", "npx tsx main.ts"],
+  [/\bjavascript\b|\bjs\b|جافا\s*سكريبت|نود/i, "JavaScript", "main.js", "node main.js"],
+  [/\bgo\b|\bgolang\b|جو\b/i, "Go", "main.go", "go run main.go"],
+  [/\bphp\b/i, "PHP", "index.php", "php index.php"],
+  [/\bswift\b/i, "Swift", "main.swift", "swift main.swift"],
+  [/\bsql\b|إس\s*كيو\s*إل/i, "SQL", "query.sql", "شغّله على أي قاعدة بيانات MySQL أو SQLite"],
+  [/\bdart\b|دارت/i, "Dart", "main.dart", "dart run main.dart"],
+  [/\bruby\b|روبي/i, "Ruby", "main.rb", "ruby main.rb"],
+  [/\bc\b(?!\+)|لغة\s*سي\b/i, "C", "main.c", "gcc main.c -o app ثم ./app"],
+];
+const CODE_WORD = /(كود|برمجه|برمجة|داله|دالة|فانكشن|function|class|خوارزميه|خوارزمية|\bcode\b|\bprogram\b|\bscript\b|سكريبت\s*(?:بايثون|جافا|سي)|برنامج)/i;
+
+function pickLang(raw) {
+  for (const [re, name, file, run] of LANG_MAP) if (re.test(raw)) return { name, file, run };
+  return null;
+}
+
+async function handleCode(env, msg, chatId, isOwner, lang) {
+  const raw = (msg.text || "").trim();
+  const brief = raw.replace(/^\/?(?:code|كود)\s*/i, "").replace(/\s+/g, " ").trim() || raw;
+  const wantsBinary = /(exe|executable|binary|ملف\s*تنفيذي|برنامج\s*جاهز|installer|setup|نسخه\s*تنفيذيه)/i.test(raw);
+  const ask = `انت مبرمج محترف. اكتب ${lang.name} كامل وشغال للمطلوب ده: «${brief}».
+قواعد:
+- كود كامل يشتغل من أول مرة، من غير pseudo-code ومن غير "..." ناقصة.
+- منظم: دوال واضحة، أسماء مفهومة، وتعليقات قصيرة بالعربي.
+- معالجة الأخطاء والحالات الطرفية.
+- من غير أي إيموجي.
+- رجّع الكود بس من غير أي شرح قبله أو بعده ومن غير علامات كود.`;
+  let out = "";
+  const style = "\n\nالمهمة الحالية: كود بس، من غير أي شرح.";
+  const parts = [{ type: "text", text: ask }];
+  const models = [...new Set([env.GEMINI_MODEL_STRONG, env.GEMINI_MODEL, "gemini-3.1-flash-lite"].filter(Boolean))];
+  for (const m of models) {
+    try {
+      const r = await geminiCall(env, parts, "", null, 6000, isOwner, m, 45000, "", style);
+      out = String((r && r.text) || "");
+      if (out.length > 250) break;
+    } catch (e) { if (CAPTURE) CAPTURE.push(`[كود ${m}: ${String(e).slice(0, 60)}]`); }
+  }
+  let code = out.replace(/```[a-zA-Z+#]*\n?/g, "").replace(/```/g, "");
+  code = code.replace(/[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0F}]/gu, "").trim();
+  if (code.length < 120) {
+    await sendText(env, chatId, "مش عارف أكتب الكود دلوقتي، جرّب تقولي المطلوب بشكل أوضح.");
+    return true;
+  }
+  const first = (brief || "برنامج").slice(0, 60);
+  let line = `ده كود ${lang.name} لـ «${first}».\n\nتشغيله: ${lang.run}`;
+  if (wantsBinary) line += "\n\nملحوظة: أنا بكتب الكود بس — مش بجمّعه ولا ببني ملف تنفيذي.";
+  await sendText(env, chatId, line);
+  await sendBytes(env, chatId, new TextEncoder().encode(code + "\n"), lang.file, `كود ${lang.name} كامل`, "text/plain");
+  return true;
+}
+
+async function handleNative(env, msg, chatId, isOwner) {
+  const raw = (msg.text || "").trim();
+  const brief = raw.replace(/^\/?(?:apk|android|app)\s*/i, "").replace(/\s+/g, " ").trim() || raw;
+  const useJava = /جافا|\bjava\b/i.test(raw) && !/كوتلن|kotlin/i.test(raw);
+  const ask = `انت مطور أندرويد شاطر. اعمل مشروع أندرويد كامل عن: «${brief}».
+اللغة: ${useJava ? "Java" : "Kotlin"} · Gradle Kotlin DSL · AGP 8.5.2 · Kotlin 1.9.24 (لو كوتلن) · compileSdk 34 · minSdk 24 · من غير أي مكتبات خارجية غير androidx.core:core-ktx.
+مطلوب الملفات دي بالظبط:
+settings.gradle.kts · build.gradle.kts · gradle.properties · app/build.gradle.kts · app/src/main/AndroidManifest.xml · app/src/main/java/com/example/app/MainActivity.${useJava ? "java" : "kt"} · app/src/main/res/values/strings.xml · app/src/main/res/values/themes.xml · .github/workflows/build.yml
+الواجهة كلها بالعربي، من غير أي إيموجي. الكود يشتغل فعلاً: شاشة كاملة بوظيفة حقيقية، ومفيش أخطاء compile.
+ملف build.yml يبني APK على GitHub Actions ويطلعه artifact.
+رجّع الملفات بالشكل ده بالظبط: كل ملف يبدأ بسطر ===FILE: المسار=== وبعده محتواه، من غير أي كلام قبله أو بعده.`;
+  let out = "";
+  const style = "\n\nالمهمة الحالية: ملفات المشروع بس بالصيغة المطلوبة، من غير أي شرح.";
+  const parts = [{ type: "text", text: ask }];
+  const models = [...new Set([env.GEMINI_MODEL_STRONG, env.GEMINI_MODEL, "gemini-3.1-flash-lite"].filter(Boolean))];
+  for (const m of models) {
+    try {
+      const r = await geminiCall(env, parts, "", null, 9000, isOwner, m, 50000, "", style);
+      out = String((r && r.text) || "");
+      if ((out.match(/===FILE:/g) || []).length >= 5) break;
+    } catch (e) { if (CAPTURE) CAPTURE.push(`[أندرويد ${m}: ${String(e).slice(0, 60)}]`); }
+  }
+  const files = [];
+  const re = /===\s*FILE:\s*(.+?)\s*===\s*\n([\s\S]*?)(?=\n===\s*FILE:|$)/g;
+  let mm;
+  while ((mm = re.exec(out))) {
+    const path = mm[1].replace(/[`"']/g, "").trim().replace(/^\.?\//, "");
+    let body = mm[2].replace(/\n+$/, "");
+    body = body.replace(/```[a-zA-Z]*\n?/g, "").replace(/```/g, "");
+    if (path && body.trim()) files.push([path, body + "\n"]);
+  }
+  if (files.length < 4) {
+    await sendText(env, chatId, "مش عارف أطلع المشروع دلوقتي، جرّب تاني بعد شوية.");
+    return true;
+  }
+  const zip = zipStore(files);
+  const safe = brief.slice(0, 40).replace(/[^\w\u0621-\u064A -]/g, "").trim() || "android";
+  await sendText(env, chatId, `جهزت مشروع أندرويد كامل (${useJava ? "Java" : "Kotlin"}) — ${files.length} ملف جوه ملف مضغوط.\n\nارفعه على GitHub وشغّل الـworkflow الموجود جواه، وGitHub Actions هيبني الـAPK مجانًا ويطلعلك ملف جاهز.\n\nمهم: أنا مش بجمّع الـAPK بنفسي — بقدر أكتب المشروع كامل بس، والتجميع بيحصل على GitHub.`);
+  await sendBytes(env, chatId, zip, `${safe}.zip`, "مشروع أندرويد كامل — ارفعه على GitHub");
+  return true;
+}
+
 async function handleSite(env, msg, chatId, isOwner) {
   const raw = (msg.text || "").trim();
   const brief = raw.replace(/^\/?(?:site|web|app|موقع|تطبيق)\s*/i, "").replace(/\s+/g, " ").trim();
@@ -1713,7 +1865,7 @@ async function handleSite(env, msg, chatId, isOwner) {
   const label = kind === "game" ? "اللعبة" : kind === "platform" ? "المنصة" : kind === "app" ? "التطبيق" : "الصفحة";
   const tail = kind === "site"
     ? "شغالة على طول، وبتفضل متاحة ٣٠ يوم."
-    : "بتشتغل في المتصفح على الموبايل، وتقدر تثبتها على الشاشة من «إضافة إلى الشاشة الرئيسية». دي نسخة ويب — لو عايز APK بعدين بنلفها بأداة تحويل.";
+    : "بتتثبت على الشاشة الرئيسية وتشتغل زي أي تطبيق. ولو عايز منها ملف APK حقيقي: انسخ اللينك وحطه في PWABuilder (خدمة مجانية) وهو بيطلعلك الـAPK جاهز.";
   await sendText(env, chatId, `جهزت ${label}: «${String(title).trim()}»\n\nاللينك:\n${url}\n\n${tail}`);
   await sendDocument(env, chatId, html, "index.html", `ملف ${label} كامل — يشتغل في أي متصفح`);
   return true;
@@ -2327,6 +2479,20 @@ async function handleMessageInner(env, msg) {
       if (SERIES_WORD.test(srRaw) && !SERIES_Q.test(srRaw) && (SERIES_ASK.test(srRaw) || srRaw.split(/\s+/).filter(Boolean).length <= 6)) {
         if (CAPTURE) CAPTURE.push("[مسار مسلسل/فيلم]");
         await handleSeries(env, msg, chatId, own);
+        return;
+      }
+      {
+        const lg = pickLang(srRaw);
+        const codeAsk = /(اكتب|اعمل|اعملي|عايز|عاوز|محتاج|ساعدني|write|make|create|build)/i.test(srRaw);
+        if (lg && CODE_WORD.test(srRaw) && codeAsk && !SITE_Q.test(srRaw)) {
+          if (CAPTURE) CAPTURE.push(`[مسار كود ${lg.name}]`);
+          await handleCode(env, msg, chatId, own, lg);
+          return;
+        }
+      }
+      if (NATIVE_RE.test(srRaw) && !SITE_Q.test(srRaw) && /(اعمل|اعملي|عايز|عاوز|اكتب|صمم|انشئ|أنشئ|سوّي|سوي|build|create|make|design|code)/i.test(srRaw)) {
+        if (CAPTURE) CAPTURE.push("[مسار مشروع أندرويد]");
+        await handleNative(env, msg, chatId, own);
         return;
       }
       if (SITE_WORD.test(srRaw) && !SITE_Q.test(srRaw) && SITE_ASK.test(srRaw)) {
