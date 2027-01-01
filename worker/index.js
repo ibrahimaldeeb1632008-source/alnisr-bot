@@ -1451,7 +1451,7 @@ async function transcribe(env, parts) {
 const TR_HEAD = /^\s*\/(?:tr|translate)(?:@\w+)?\b[\s:،,]*/i;
 const TR_BARE = /^\s*(?:ترجم|ترجملي|ترجمه|ترجمها|ترجمهالي|ترجمليها|ترجميلي|اترجم)\s*[؟!.،]*\s*$/i;
 // صياغة طبيعية: «ترجملي الكلام ده» / «ترجم ده» / «عايز ترجمة للنص»
-const TR_NAT = /^\s*(?:ترجم|ترجملي|ترجميلي|ترجمه|ترجمها|ترجميها|اترجم|عايز\s*ترجمه|عايز\s*ترجمة|محتاج\s*ترجمة|translate)\b/i;
+const TR_NAT = /^\s*(?:ترجم|ترجملي|ترجميلي|ترجمه|ترجمها|ترجميها|اترجم|عايز\s*ترجمه|عايز\s*ترجمة|محتاج\s*ترجمة|translate)(?=\s|$|[:،,.!؟])/i;
 
 function looksArabic(t) {
   const x = String(t || "");
@@ -1464,6 +1464,7 @@ function looksArabic(t) {
 const TR_INSTR = "ترجم المحتوى اللي معايا للعربي (فصحى سهلة ومباشرة). لو فيه صورة فيها كلام: اقرا الكلام اللي جواها الأول وبعدين اترجمه. اكتب الترجمة بس، من غير مقدمات ولا تعليق ولا شرح، وحافظ على الأسطر والتنسيق.";
 
 async function handleTranslate(env, msg, chatId, isOwner) {
+
   const raw = (msg.text || msg.caption || "").trim();
   const body = raw.replace(TR_HEAD, "").replace(TR_NAT, "").replace(/^\s*(?:لي|لى|ده|دي|الكلام\s*ده|النص\s*ده|الكلام|النص)\s*[:،-]?\s*/i, "").trim();
   let hint = "", parts = [];
@@ -1485,6 +1486,7 @@ async function handleTranslate(env, msg, chatId, isOwner) {
     await sendText(env, chatId, "الكلام ده عربي أصلاً، مش محتاج ترجمة.");
     return true;
   }
+  if (!CAPTURE && (parts.length || hint.length > 300)) { try { await sendText(env, chatId, "ثانية…"); } catch (e) {} }
   const ask = hint ? `${TR_INSTR}\n\nالنص:\n${hint}` : TR_INSTR;
   const style = "\n\nالمهمة الحالية: ترجمة فقط. متردش على الكلام اللي جواك ومتعلّقش عليه، اترجمه للعربي وخلاص.";
   let out = null;
@@ -1506,7 +1508,7 @@ async function handleTranslate(env, msg, chatId, isOwner) {
 // ---------------------------------------------------------------- مسلسلات وأفلام
 const SERIES_WORD = /(مسلسل|مسلسله|مسلسلة|فيلم|سيناريو|\bseries\b|\bfilm\b|\bmovie\b)/i;
 const SERIES_ASK = /(اعمل|اعملي|عايز|عاوز|عاوزه|اكتب|حضّر|حضر|جهّز|جهز|انشئ|أنشئ|سوّي|سوي|خطط|create|make|write|plan)/i;
-const SERIES_Q = /^\s*(ايه|إيه|أيه|احسن|أحسن|مين|فين|امتي|إمتى|ليه|ازاي|إزاي|كام|هل|اقترح|رشح)\b/;
+const SERIES_Q = /^\s*(ايه|إيه|أيه|احسن|أحسن|مين|فين|امتي|إمتى|ليه|ازاي|إزاي|كام|هل|اقترح|رشح)(?=\s|$|[؟!.,])/;
 const SERIES_IMGS_RE = /(?:صور|صوّر|اعمل صور|كمّل صور)\s*(?:الحلقه|الحلقة|حلقه|حلقة)?\s*([0-9٠-٩]+)?/;
 
 function seriesTopic(raw) {
@@ -1579,6 +1581,8 @@ async function sendSceneImages(env, chatId, plan, epNo, cap) {
 }
 
 async function handleSeries(env, msg, chatId, isOwner) {
+  if (!CAPTURE) { try { await sendText(env, chatId, "ثانية…"); } catch (e) {} }
+
   const raw = (msg.text || "").trim();
   const isFilm = /(فيلم|\bfilm\b|\bmovie\b)/i.test(raw);
   const topic = seriesTopic(raw);
@@ -1634,7 +1638,7 @@ async function handleSeriesImages(env, msg, chatId, m) {
 // ---------------------------------------------------------------- صفحات ويب
 const SITE_WORD = /(موقع|مواقع|ويب\s*سايت|لاندنج|صفحه\s*هبوط|صفحة\s*هبوط|تطبيق|ابليكيشن|أبليكيشن|برنامج|لعبة|لعبه|منصة|منصه|متجر|بوت|\bwebsite\b|\bwebpage\b|\blanding\b|\bapp\b|\bapplication\b|\bgame\b|\bplatform\b|\bbot\b)/i;
 const SITE_ASK = /(اعمل|اعملي|عايز|عاوز|اكتب|صمم|انشئ|أنشئ|سوّي|سوي|build|create|make|design|code)/i;
-const SITE_Q = /^\s*(ايه|إيه|أيه|احسن|أحسن|مين|فين|امتي|إمتى|ليه|ازاي|إزاي|كام|هل)\b/;
+const SITE_Q = /^\s*(ايه|إيه|أيه|احسن|أحسن|مين|فين|امتي|إمتى|ليه|ازاي|إزاي|كام|هل)(?=\s|$|[؟!.,])/;
 
 // ---------------------------------------------------------------- مشاريع أندرويد (APK)
 const CRC_T = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
@@ -1711,6 +1715,8 @@ function pickLang(raw) {
 }
 
 async function handleCode(env, msg, chatId, isOwner, lang) {
+  if (!CAPTURE) { try { await sendText(env, chatId, "ثانية…"); } catch (e) {} }
+
   // lang: {name, file, run} — أي لغة يسميها المستخدم، مش قايمة ثابتة
   const raw = (msg.text || "").trim();
   const brief = raw.replace(/^\/?(?:code|كود)\s*/i, "").replace(/\s+/g, " ").trim() || raw;
@@ -1725,7 +1731,7 @@ async function handleCode(env, msg, chatId, isOwner, lang) {
   let out = "";
   const style = "\n\nالمهمة الحالية: كود بس، من غير أي شرح.";
   const parts = [{ type: "text", text: ask }];
-  const models = [...new Set([env.GEMINI_MODEL_STRONG, env.GEMINI_MODEL, "gemini-3.1-flash-lite"].filter(Boolean))];
+  const models = [...new Set([env.GEMINI_MODEL, env.GEMINI_MODEL_STRONG, "gemini-3.1-flash-lite"].filter(Boolean))];
   for (const m of models) {
     try {
       const r = await geminiCall(env, parts, "", null, 6000, isOwner, m, 45000, "", style);
@@ -1748,6 +1754,8 @@ async function handleCode(env, msg, chatId, isOwner, lang) {
 }
 
 async function handleNative(env, msg, chatId, isOwner) {
+  if (!CAPTURE) { try { await sendText(env, chatId, "ثانية…"); } catch (e) {} }
+
   const raw = (msg.text || "").trim();
   const brief = raw.replace(/^\/?(?:apk|android|app)\s*/i, "").replace(/\s+/g, " ").trim() || raw;
   const useJava = /جافا|\bjava\b/i.test(raw) && !/كوتلن|kotlin/i.test(raw);
@@ -1761,7 +1769,7 @@ settings.gradle.kts · build.gradle.kts · gradle.properties · app/build.gradle
   let out = "";
   const style = "\n\nالمهمة الحالية: ملفات المشروع بس بالصيغة المطلوبة، من غير أي شرح.";
   const parts = [{ type: "text", text: ask }];
-  const models = [...new Set([env.GEMINI_MODEL_STRONG, env.GEMINI_MODEL, "gemini-3.1-flash-lite"].filter(Boolean))];
+  const models = [...new Set([env.GEMINI_MODEL, env.GEMINI_MODEL_STRONG, "gemini-3.1-flash-lite"].filter(Boolean))];
   for (const m of models) {
     try {
       const r = await geminiCall(env, parts, "", null, 9000, isOwner, m, 50000, "", style);
@@ -1790,6 +1798,8 @@ settings.gradle.kts · build.gradle.kts · gradle.properties · app/build.gradle
 }
 
 async function handleSite(env, msg, chatId, isOwner) {
+  if (!CAPTURE) { try { await sendText(env, chatId, "ثانية…"); } catch (e) {} }
+
   const raw = (msg.text || "").trim();
   const brief = raw.replace(/^\/?(?:site|web|app|موقع|تطبيق)\s*/i, "").replace(/\s+/g, " ").trim();
   const isBot = /(^|\s)(بوت|bot)(\s|$)/i.test(raw) && /(بوت|bot)/i.test(raw);
@@ -1816,15 +1826,15 @@ async function handleSite(env, msg, chatId, isOwner) {
   let outText = "";
   const style = "\n\nالمهمة الحالية: الكود بس، من غير أي شرح.";
   const parts = [{ type: "text", text: base + "\n" + perKind[kind] + (kind === "bot" ? "" : "\n\nرد بكود HTML بس من <!DOCTYPE html> لـ </html>.") }];
-  const models = [...new Set([env.GEMINI_MODEL_STRONG, env.GEMINI_MODEL, "gemini-3.1-flash-lite"].filter(Boolean))];
+  const models = [...new Set([env.GEMINI_MODEL, env.GEMINI_MODEL_STRONG, "gemini-3.1-flash-lite"].filter(Boolean))];
   for (const m of models) {
     try {
       const r = await geminiCall(env, parts, "", null, 8000, isOwner, m, 45000, "", style);
       outText = String((r && r.text) || "");
-      if (kind === "bot" ? outText.length > 400 : (/<body/i.test(outText) && outText.length > 4500)) break;
+      if (kind === "bot" ? outText.length > 400 : (/<body/i.test(outText) && outText.length > 2200)) break;
     } catch (e) { if (CAPTURE) CAPTURE.push(`[بناء ${m}: ${String(e).slice(0, 60)}]`); }
   }
-  if (kind === "bot" ? outText.length < 400 : !(/<body/i.test(outText) && outText.length > 4500)) {
+  if (kind === "bot" ? outText.length < 400 : !(/<body/i.test(outText) && outText.length > 2200)) {
     try {
       const g = await groqChat(env, parts, "", 6000, isOwner, undefined, 45000, "", style);
       outText = String((g && g.text) || "");
@@ -2331,7 +2341,7 @@ async function handleMessageInner(env, msg) {
 
   // رسالة مؤقتة واحدة بتتبدل بالرد — بتتعمل بعد ما الميزات المحلية تاخد فرصتها
   if (quickText && !quickText.startsWith("/") && !msg.photo && !msg.voice && !msg.document && !msg.video) {
-    placeholderId = await sendPlaceholder(env, chatId, "…");
+    placeholderId = await sendPlaceholder(env, chatId, "ثانية…");
     if (CAPTURE) CAPTURE.push(`[أول حاجة ظهرت بعد ${Date.now() - t0}ms]`);
   }
 
@@ -2640,14 +2650,11 @@ async function handleMessageInner(env, msg) {
       if (firstPaint || CAPTURE) return;
       try {
         if (placeholderId && placeholderId !== -1) {
-          await tg(env, "editMessageText", { chat_id: chatId, message_id: placeholderId, text: "معلش، الرد واخد وقت النهاردة. جاي أهو:" });
+          await tg(env, "editMessageText", { chat_id: chatId, message_id: placeholderId, text: "لسه بجهز الرد…" });
         }
       } catch (e) {}
     }, 8000);
-    const thinkingTimer = setTimeout(async () => {
-      if (firstPaint || !placeholderId || CAPTURE) return;
-      try { await tg(env, "editMessageText", { chat_id: chatId, message_id: placeholderId, text: "بفكر…" }); } catch (e) {}
-    }, 3000);
+    const thinkingTimer = setTimeout(() => {}, 1);   // اتشالت: مفيش «بفكر…» بعد الثواني
     const onPartial = async (partial) => {
       if (env && env.__ONPARTIAL) { try { env.__ONPARTIAL(partial); } catch (e) {} }
       clearTimeout(thinkingTimer);
