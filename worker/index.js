@@ -1711,6 +1711,7 @@ function pickLang(raw) {
 }
 
 async function handleCode(env, msg, chatId, isOwner, lang) {
+  // lang: {name, file, run} — أي لغة يسميها المستخدم، مش قايمة ثابتة
   const raw = (msg.text || "").trim();
   const brief = raw.replace(/^\/?(?:code|كود)\s*/i, "").replace(/\s+/g, " ").trim() || raw;
   const wantsBinary = /(exe|executable|binary|ملف\s*تنفيذي|برنامج\s*جاهز|installer|setup|نسخه\s*تنفيذيه)/i.test(raw);
@@ -1739,7 +1740,7 @@ async function handleCode(env, msg, chatId, isOwner, lang) {
     return true;
   }
   const first = (brief || "برنامج").slice(0, 60);
-  let line = `ده كود ${lang.name} لـ «${first}».\n\nتشغيله: ${lang.run}`;
+  let line = `ده كود ${lang.name} لـ «${first}».\n\nتشغيله: ${lang.run}\n\nاللغات المشهورة بتطلع أنضف، ولو اللغة نادرة ممكن تحتاج تعديل صغير.`;
   if (wantsBinary) line += "\n\nملحوظة: أنا بكتب الكود بس — مش بجمّعه ولا ببني ملف تنفيذي.";
   await sendText(env, chatId, line);
   await sendBytes(env, chatId, new TextEncoder().encode(code + "\n"), lang.file, `كود ${lang.name} كامل`, "text/plain");
@@ -2483,10 +2484,13 @@ async function handleMessageInner(env, msg) {
       }
       {
         const lg = pickLang(srRaw);
+        const named = (srRaw.match(/بلغة\s+([A-Za-z\u0621-\u064A]{2,20})/) || [])[1] || "";
         const codeAsk = /(اكتب|اعمل|اعملي|عايز|عاوز|محتاج|ساعدني|write|make|create|build)/i.test(srRaw);
-        if (lg && CODE_WORD.test(srRaw) && codeAsk && !SITE_Q.test(srRaw)) {
-          if (CAPTURE) CAPTURE.push(`[مسار كود ${lg.name}]`);
-          await handleCode(env, msg, chatId, own, lg);
+        const anyLang = lg || named || /(برمجه|برمجة|\bcode\b|\bprogram\b)/i.test(srRaw);
+        if (anyLang && CODE_WORD.test(srRaw) && codeAsk && !SITE_Q.test(srRaw)) {
+          const target = lg || { name: named || "اللغة المطلوبة", file: "main.txt", run: "شغّله بالطريقة المعتادة في اللغة دي" };
+          if (CAPTURE) CAPTURE.push(`[مسار كود ${target.name}]`);
+          await handleCode(env, msg, chatId, own, target);
           return;
         }
       }
